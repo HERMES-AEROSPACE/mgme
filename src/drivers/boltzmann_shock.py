@@ -1,10 +1,11 @@
 import numpy as np
 from ..banner import print_banner
-from ..shock_helper import ic, KT_central2, generate_regular_samples
+from ..shock_helper import ic, ic_analytic, KT_central2, generate_regular_samples
 from ..shock_helper import calc_flux_analytical, calc_flux_int
+from ..shock_helper import cell_stress_heatflux
 from ..physics.grid import calculate_velocity_grid
 from ..physics.collide import collide
-from ..config_1d import (CONSTANTS, FREESTREAM_PARAMS, PHYS_SPACE, GROUP_PARAMS,
+from ..config_1d import (CONSTANTS, FREESTREAM_PARAMS, PHYS_SPACE,
                           VELOCITY_SPACE, SIMULATION_PARAMS, AMR, MASTER_GRID)
 from ..amr import VelocityGroup, fit_maxent_weights
 from ..amr.shock_amr import (bounds_list_from_leaves, apply_splits,
@@ -104,9 +105,12 @@ def run_simulation():
     print('dx:', dx)
 
     # Calculate initial condition on physical grid (Maxwellian everywhere,
-    # cosine ramped from freestream to post-shock conditions).
-    transition_start = -25
-    transition_end = 15
+    # cosine ramped from freestream to post-shock conditions). Ramp spans
+    # the full domain so cell 0 is freestream (matching the inflow BC) and
+    # the last cell is post-shock — avoids IC/BC mismatch when xj_range
+    # changes.
+    transition_start = PHYS_SPACE['xj_range'][0]
+    transition_end = PHYS_SPACE['xj_range'][1]
     ramp_length = transition_end - transition_start
 
     t_ramp = (xj_vec - transition_start) / ramp_length
@@ -130,23 +134,25 @@ def run_simulation():
         split_mode=AMR['split_mode'],
     )
 
-    # Single-group IC integration: ic() expects integer index slices into
-    # the velocity grid; for the root leaf those are just [0, num_c?] for
-    # each axis.
-    single_group_bounds = np.array([[[0, VELOCITY_SPACE['num_cx']],
-                                     [0, VELOCITY_SPACE['num_cy']],
-                                     [0, VELOCITY_SPACE['num_cz']]]])
+    # Single-group analytic IC integration: ic_analytic computes per-leaf
+    # Maxwellian moments via erf-based integrals, exact for the Maxwellian
+    # IC and conservative across arbitrary leaf partitions.
+    root_leaf_bounds = np.array([[CX_LB, CX_UB, CY_LB, CY_UB, CZ_LB, CZ_UB]])
     restart = 0
-    U0, f = ic(cx, cy, cz, cx_vec, cy_vec, cz_vec,
-               n_val, u_val, T_val,
-               VELOCITY_SPACE['num_cx'], VELOCITY_SPACE['num_cy'], VELOCITY_SPACE['num_cz'],
-               numXj, 1, single_group_bounds)
+    U0 = ic_analytic(n_val, u_val, T_val, numXj, root_leaf_bounds)
+    f = None  # legacy return — not used downstream (kept None for clarity)
     if restart:
         data = np.load('simulation_data/U2000.npy')
         print('Restarting from...')
         U = data
     else:
         U = U0.copy()
+    # IC distribution plot — skipped under analytic IC (f is None) since
+    # we no longer materialize the discrete distribution.
+    if f is not None:
+        plt.plot(cy_vec, np.trapezoid(np.trapezoid(f[0], cz_vec, axis=2), cx_vec, axis=0))
+        plt.plot(cy_vec, np.trapezoid(np.trapezoid(n_val[-1] * f[-1], cz_vec, axis=2), cx_vec, axis=0))
+        plt.savefig('plots/icdist.pdf')
 
     initial_f = 'simulation_data/U{}.npy'.format(0)
     with open(initial_f, 'wb') as file:
@@ -233,13 +239,13 @@ def run_simulation():
         """Re-integrate the (cosine-ramped Maxwellian) IC onto the current
         partition. Cell 0 of the result is the freestream-Maxwellian
         inflow used by the per-step BC; the remaining cells aren't read,
-        but the full array keeps shapes aligned with U."""
-        gb = _leaf_index_bounds(leaves)
-        U_new, _ = ic(cx, cy, cz, cx_vec, cy_vec, cz_vec, n_val, u_val, T_val,
-                      VELOCITY_SPACE['num_cx'], VELOCITY_SPACE['num_cy'],
-                      VELOCITY_SPACE['num_cz'],
-                      numXj, len(leaves), gb)
-        return U_new
+        but the full array keeps shapes aligned with U.
+
+        Uses ic_analytic so the result is mass-conservative under arbitrary
+        AMR partitions — the prior np.trapezoid path lost ~1 grid-cell of
+        mass per partition boundary."""
+        lb = bounds_list_from_leaves(leaves)  # (n_groups, 6) continuous bounds
+        return ic_analytic(n_val, u_val, T_val, numXj, lb)
 
     # After all initial splits: re-integrate the IC over the new bounds,
     # then refit leaves on the freshly-integrated cell-summed moments.
@@ -289,7 +295,9 @@ def run_simulation():
             second_moment_x += np.sum(vx_i**2 * w_i)
         Tx = second_moment_x / rho - ux**2 if rho > 0 else 0.0
 
-        return i, coll, flux, lam_out, Tx
+        tau, q, _ = cell_stress_heatflux(num_groups, weights, offsets, x_s, y_s, z_s)
+
+        return i, coll, flux, lam_out, Tx, tau, q
 
     n_iters = int(np.ceil(int(t_end / dt) / 100) * 100) + 1
     for t in range(1, n_iters):
@@ -362,9 +370,11 @@ def run_simulation():
                 for i in range(0, numXj)
             )
 
-        Tx_hist = np.zeros(numXj)
+        Tx_hist  = np.zeros(numXj)
+        tau_hist = np.zeros((numXj, 3, 3))
+        q_hist   = np.zeros((numXj, 3))
 
-        for i, coll, flux, lam_out, Tx in step_dt:
+        for i, coll, flux, lam_out, Tx, tau, q in step_dt:
             k1_c[i, :, 0] = coll[0]
             k1_c[i, :, 1] = coll[1]
             k1_c[i, :, 2] = coll[2]
@@ -372,10 +382,12 @@ def run_simulation():
             k1_c[i, :, 4] = coll[4]
             F1[i] = flux
             lam_cache[i] = lam_out
-            Tx_hist[i] = Tx
+            Tx_hist[i]  = Tx
+            tau_hist[i] = tau
+            q_hist[i]   = q
 
         # 5. Transport on the same new partition.
-        k1_f = KT_central2(U, F1, numXj, num_groups, dt, dx, CX_LB, CX_UB)
+        k1_f = KT_central2(U, F1, numXj, num_groups, dt, dx, bounds_list)
         U += (k1_f + k1_c) * dt
 
         # Carry k1_c forward for next step's AMR signal update.
@@ -390,6 +402,20 @@ def run_simulation():
             with open(f2, 'wb') as file:
                 np.save(file, Tx_hist)
             print(t * dt, t + 0, f'num_groups={num_groups}')
+
+            f3 = 'simulation_data/tau{}.npy'.format(t + 0)
+            with open(f3, 'wb') as file:
+                np.save(file, tau_hist)
+
+            f4 = 'simulation_data/q{}.npy'.format(t + 0)
+            with open(f4, 'wb') as file:
+                np.save(file, q_hist)
+
+            # Per-step leaf partition — lets collision_diagnostic.py
+            # reconstruct collide()/KT_central2() offline from a saved U.
+            f5 = 'simulation_data/bounds{}.npy'.format(t + 0)
+            with open(f5, 'wb') as file:
+                np.save(file, bounds_list)
 
 if __name__ == '__main__':
     run_simulation()

@@ -24,6 +24,67 @@ def initialize_maxwellian(m_hat, n_hat, T_hat, v_hat, cx, cy, cz):
 
     return dist
 
+def _maxwellian_moments_box(n, u, T, xlo, xhi, ylo, yhi, zlo, zhi):
+    """Analytic five-moment integral of a Maxwellian f(v) =
+    n*(b/π)^1.5 * exp(-b*((vx-u)^2 + vy^2 + vz^2)) with b=1/T, over the
+    velocity box [xlo,xhi]×[ylo,yhi]×[zlo,zhi]. Returns
+    mu = [n, n*ux, n*uy, n*uz, n*<|v|^2>] for the truncated distribution
+    via erf-based integrals. Reproduces calc_moment for a Maxwellian f
+    *without* discretization error — needed because trapezoidal sums on
+    integer-sliced velocity grids leak ~1 grid-cell of mass per partition
+    boundary, which compounds badly as the AMR refines."""
+    b = 1.0 / T
+    A = n * (b / np.pi)**1.5
+
+    sb = np.sqrt(b)
+    spi4b = np.sqrt(np.pi / (4 * b))
+    inv2b = 1.0 / (2 * b)
+
+    def I_shifted(lo, hi, w):
+        # ∫ (v-w)^k exp(-b*(v-w)^2) dv from lo to hi, for k=0,1,2
+        sLo = sb * (lo - w); sHi = sb * (hi - w)
+        I0 = spi4b * (special.erf(sHi) - special.erf(sLo))
+        e_lo = np.exp(-sLo**2); e_hi = np.exp(-sHi**2)
+        I1 = (e_lo - e_hi) * inv2b
+        I2 = inv2b * (I0 + (lo - w) * e_lo - (hi - w) * e_hi)
+        return I0, I1, I2
+
+    Ix0, Ix1s, Ix2s = I_shifted(xlo, xhi, u)
+    Iy0, Iy1s, Iy2s = I_shifted(ylo, yhi, 0.0)
+    Iz0, Iz1s, Iz2s = I_shifted(zlo, zhi, 0.0)
+
+    # Convert (v-w)^k integrals into v^k integrals
+    Ix1 = Ix1s + u * Ix0
+    Ix2 = Ix2s + 2 * u * Ix1s + u * u * Ix0
+    Iy1, Iy2 = Iy1s, Iy2s   # peak at 0
+    Iz1, Iz2 = Iz1s, Iz2s
+
+    mu = np.zeros(5)
+    mu[0] = A * Ix0 * Iy0 * Iz0
+    mu[1] = A * Ix1 * Iy0 * Iz0
+    mu[2] = A * Ix0 * Iy1 * Iz0
+    mu[3] = A * Ix0 * Iy0 * Iz1
+    mu[4] = A * (Ix2 * Iy0 * Iz0 + Ix0 * Iy2 * Iz0 + Ix0 * Iy0 * Iz2)
+    return mu
+
+
+def ic_analytic(n_val, u_val, T_val, numXj, leaf_bounds):
+    """Analytic IC integration: per-cell Maxwellian moments over each
+    leaf's velocity box. Drop-in replacement for ic() that is conservative
+    across arbitrary leaf partitions. leaf_bounds is (num_groups, 6)
+    [xlo, xhi, ylo, yhi, zlo, zhi] in continuous velocity units."""
+    num_groups = leaf_bounds.shape[0]
+    U0 = np.zeros((numXj, num_groups, 5))
+    for c in range(numXj):
+        for g in range(num_groups):
+            U0[c, g] = _maxwellian_moments_box(
+                n_val[c], u_val[c], T_val[c],
+                leaf_bounds[g, 0], leaf_bounds[g, 1],
+                leaf_bounds[g, 2], leaf_bounds[g, 3],
+                leaf_bounds[g, 4], leaf_bounds[g, 5])
+    return U0
+
+
 def ic(cx, cy, cz, cx_vec, cy_vec, cz_vec, n_val, u_val, T_val, numCx, numCy, numCz, numXj, num_groups, group_bounds):
     f = np.zeros((numXj, numCx, numCy, numCz))
     U0 = np.zeros((numXj, num_groups, 5))
@@ -270,17 +331,20 @@ def LF_central1_conservative(U_list, F_list, numXj, n_groups, lam):
 
     return k
 
-def KT_central2(U_list, F_list, numXj, n_groups, dt, dx, CX_LB, CX_UB):
+def KT_central2(U_list, F_list, numXj, n_groups, dt, dx, group_bounds):
     # Returns dU/dt and not U^{n+1}. Requires a little different treatment than LF_central1 method.
+    # group_bounds: (n_groups, 6) array [xlo, xhi, ylo, yhi, zlo, zhi] per group.
     k = np.zeros((numXj, n_groups, 5))
 
     p = np.arange(2, numXj - 2, 1)
     theta = 1.0
 
-    a_plus = np.abs(CX_UB)
-    a_minus = np.abs(CX_UB)
-
     for i in range(0, n_groups):
+        # Local KT dissipation speed: no moment of group i can propagate in
+        # physical x faster than the fastest particle in its velocity support.
+        a_plus = max(abs(group_bounds[i, 0]), abs(group_bounds[i, 1]))
+        a_minus = a_plus
+
         uR_plus = U_list[p + 1, i] - dx/2 * minmod3(theta * (U_list[p + 1, i] - U_list[p, i])/dx, (U_list[p + 2, i] - U_list[p, i])/(2*dx), theta * (U_list[p + 2, i] - U_list[p + 1, i])/dx)
         uL_plus = U_list[p, i] + dx/2 * minmod3(theta * (U_list[p, i] - U_list[p - 1, i])/dx, (U_list[p + 1, i] - U_list[p - 1, i])/(2*dx), theta * (U_list[p + 1, i] - U_list[p, i])/dx)
         uR_minus = U_list[p, i] - dx/2 * minmod3(theta * (U_list[p, i] - U_list[p - 1, i])/dx, (U_list[p + 1, i] - U_list[p - 1, i])/(2*dx), theta * (U_list[p + 1, i] - U_list[p, i])/dx)
@@ -489,3 +553,35 @@ def generate_regular_samples(p, U_i, num_groups, bounds_list, lam_cache_i, n_sig
 
     return (weights, num_valid_samples, lam_out, x_sample, y_sample, z_sample, offsets)
 
+def cell_stress_heatflux(num_groups, weights, offsets, x_s, y_s, z_s):
+    # Per-cell stress tensor and heat flux from the flat sample arrays
+    # produced by generate_regular_samples for a single physical cell.
+    n = weights.sum()
+    if n <= 0.0:
+        return np.zeros((3, 3)), np.zeros(3), 0.0
+    ux = (weights * x_s).sum() / n
+    uy = (weights * y_s).sum() / n
+    uz = (weights * z_s).sum() / n
+
+    P = np.zeros((3, 3))
+    q = np.zeros(3)
+    for g in range(num_groups):
+        s, e = int(offsets[g]), int(offsets[g+1])
+        if e <= s:
+            continue
+        w = weights[s:e]
+        cx = x_s[s:e] - ux
+        cy = y_s[s:e] - uy
+        cz = z_s[s:e] - uz
+        c2 = cx*cx + cy*cy + cz*cz
+
+        P[0,0] += (w * cx*cx).sum(); P[1,1] += (w * cy*cy).sum(); P[2,2] += (w * cz*cz).sum()
+        P[0,1] += (w * cx*cy).sum(); P[0,2] += (w * cx*cz).sum(); P[1,2] += (w * cy*cz).sum()
+        q[0]   += 0.5 * (w * cx * c2).sum()
+        q[1]   += 0.5 * (w * cy * c2).sum()
+        q[2]   += 0.5 * (w * cz * c2).sum()
+    P[1,0], P[2,0], P[2,1] = P[0,1], P[0,2], P[1,2]
+
+    p   = np.trace(P) / 3.0
+    tau = P - p * np.eye(3)
+    return tau, q, p
