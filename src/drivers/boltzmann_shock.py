@@ -6,14 +6,15 @@ from ..shock_helper import cell_stress_heatflux
 from ..physics.grid import calculate_velocity_grid
 from ..physics.collide import collide
 from ..config_1d import (CONSTANTS, FREESTREAM_PARAMS, PHYS_SPACE,
-                          VELOCITY_SPACE, SIMULATION_PARAMS, AMR, MASTER_GRID)
+                          VELOCITY_SPACE, SIMULATION_PARAMS, AMR, MASTER_GRID,
+                          THRESHOLDS)
 from ..amr import VelocityGroup, fit_maxent_weights
 from ..amr.shock_amr import (bounds_list_from_leaves, apply_splits,
                               apply_coarsens)
 import itertools
 from scipy import special
 from joblib import Parallel, delayed, parallel_backend
-import time, sys, cProfile, io, pstats
+import time, sys, cProfile, io, pstats, csv
 from numba import types
 from scipy.stats import qmc
 from matplotlib import pyplot as plt
@@ -55,21 +56,22 @@ def run_simulation():
     u2 = u1 * rho1/rho2
     Ma2 = Ma1 * u2/u1 * (T1/T2)**0.5
     n2 = P2/(R * T2) * 1/m
-    print(n1)
+    print('Free stream parameters:', rho1, T1, Ma1)
+    print('Post shock parameters:', rho2, T2, Ma2)
 
     # Set up reference variables.
     m_ref = m
     n_ref = n1
-    T_ref = T1
+    T_ref = 273
     d_ref = d
     c_ref = np.sqrt((2 * k * T_ref)/m_ref)
+    print(u1/c_ref, n2/n_ref, T2/T_ref)
     sigma_ref = np.pi * d_ref**2
     lam_ref = 1/(n_ref * sigma_ref)
     L_ref = lam_ref
     Kn = lam_ref / L_ref
     t_ref = L_ref / c_ref
-    gamma_omega = special.gamma(5/2 - omega)
-    sigma_coeff_hat = m_r**(0.5 - omega) / gamma_omega
+    sigma_coeff_hat = m_r**(0.5 - omega) / special.gamma(5/2 - omega)
     print('Reference mean free path:', lam_ref, '[m]')
     print('Characteristic length:', L_ref, '[m]')
     print('Knudsen number:', Kn)
@@ -90,8 +92,9 @@ def run_simulation():
     # Set up time step and simulation parameters.
     cfl = SIMULATION_PARAMS['cfl']
     t_end = SIMULATION_PARAMS['t_end']
+    theta = SIMULATION_PARAMS['theta']
     T_local = T2 / T_ref   # downstream temperature, nondimensional
-    T_d = 1.0          # reference temperature used to calculate species diameter
+    T_d = 273 / T_ref           # reference temperature used to calculate species diameter
     v_max = np.max([np.abs(CX_UB), np.abs(CX_LB)])
 
     tc_vhs = 1 / (2 * (d/d_ref)**2 * (n2/n_ref) * np.sqrt(2 * T_d / np.pi) * (T_local/T_d)**(1-omega))
@@ -101,16 +104,12 @@ def run_simulation():
 
     print('CFL number:', cfl)
     print('Collision time scale:', tc_vhs * t_ref, '[s]')
+    print('nd tc_vhs, tc_conv:', tc_vhs, tc_conv)
     print('Time step:', dt)
     print('dx:', dx)
 
-    # Calculate initial condition on physical grid (Maxwellian everywhere,
-    # cosine ramped from freestream to post-shock conditions). Ramp spans
-    # the full domain so cell 0 is freestream (matching the inflow BC) and
-    # the last cell is post-shock — avoids IC/BC mismatch when xj_range
-    # changes.
-    transition_start = PHYS_SPACE['xj_range'][0]
-    transition_end = PHYS_SPACE['xj_range'][1]
+    transition_start = -5
+    transition_end = 5
     ramp_length = transition_end - transition_start
 
     t_ramp = (xj_vec - transition_start) / ramp_length
@@ -213,6 +212,17 @@ def run_simulation():
             if leaf.can_split(leaf.split_dim):
                 leaf.split(0)
 
+    # Force a permanent group boundary at vx=0 so NO group straddles zero. This
+    # lets outflow_mode='kinetic' classify every group as purely incoming
+    # (vx>0) or outgoing (vx<0) at each boundary. Runtime AMR only bisects
+    # (which preserves an existing boundary) and coarsening is disabled, so this
+    # one-time split persists for the whole run. At most one leaf straddles 0.
+    if AMR.get('force_zero_split', False):
+        for leaf in root.get_leaves():
+            if leaf.xbounds[0] < 0.0 < leaf.xbounds[1]:
+                leaf.split_at(0.0, dim=0)
+                break
+
     # Build leaf-bounds → grid-index slices for ic(), which expects integer
     # index ranges. Boundary leaves whose upper bound matches the grid wall
     # need to be promoted to the full count (searchsorted returns the
@@ -276,12 +286,13 @@ def run_simulation():
 
     def step(i, U_i, bounds_list, num_groups, CX_LB, CX_UB, CY_LB, CY_UB, CZ_LB, CZ_UB, key_type, sigma_coeff_hat, omega, alpha, lam_cache_i):
         # Calculate weights through optimization.
-        weights, num_valid_samples, lam_out, x_s, y_s, z_s, offsets = generate_regular_samples(i, U_i, num_groups, bounds_list, lam_cache_i)
+        weights, num_valid_samples, lam_out, x_s, y_s, z_s, offsets = generate_regular_samples(i, U_i, num_groups, bounds_list, lam_cache_i, n_fine=SIMULATION_PARAMS['n_fine'], analytic_fit=SIMULATION_PARAMS['analytic_fit'])
 
         # Advance the collision and flux forward.
         coll = collide(x_s, y_s, z_s, weights, num_valid_samples, bounds_list, num_groups, \
                         n_coll, CX_LB, CX_UB, CY_LB, CY_UB, CZ_LB, CZ_UB, key_type, sigma_coeff_hat, omega, alpha)
-        flux = calc_flux_int(num_groups, weights, offsets, x_s, y_s, z_s)
+        # flux = calc_flux_int(num_groups, weights, offsets, x_s, y_s, z_s)
+        flux = calc_flux_analytical(lam_cache_i, bounds_list, num_groups, U_i)
 
         second_moment_x = 0.0
         rho  = np.sum(U_i[:, 0])          # cell total density
@@ -300,10 +311,64 @@ def run_simulation():
         return i, coll, flux, lam_out, Tx, tau, q
 
     n_iters = int(np.ceil(int(t_end / dt) / 100) * 100) + 1
+
+    # Realizability limiter: lowest translational T a (cell, group) is allowed
+    # to carry after the Euler update. Groups below this are projected back by
+    # raising e (mass + momentum untouched). Cumulative repair is tracked so we
+    # can confirm it stays negligible vs. domain totals.
+    REAL_T_FLOOR = 1e-8
+    # Upper realizability bound. The disc>=0 limiter only guards NEGATIVE
+    # effective T; a tail group that collide loads with a far-out-of-box
+    # scattered velocity (unclamped deposit) gets a mean OUTSIDE its box and a
+    # huge +T -> Newton can't fit it -> flux frozen -> a_plus (box-bounded)
+    # under-dissipates it -> forward-Euler blows it up (saw cell-E -> 1e5,
+    # domain E -> 2e6). No truncated state with all mass in the velocity box
+    # can have effective T above ~(half the box span)^2, so cap there: any
+    # group past it is a runaway and is collapsed to rest like a starved one.
+    T_CAP = ((CX_UB - CX_LB) / 2.0) ** 2
+    rl_dener   = 0.0    # cumulative energy added by the (bounded) e-floor
+    rl_dmass   = 0.0    # cumulative mass adjustment from clamping n<0
+    rl_eener   = 0.0    # cumulative energy change from collapsing starved groups
+    rl_pshrink = 0.0    # cumulative |p| removed by the conservative momentum shrink
+    rl_hot     = 0.0    # cumulative energy removed by collapsing runaway-hot groups
+
     for t in range(1, n_iters):
         # 1. Boundary conditions (use current U shape).
-        U[0, :] = U0[0, :]
-        U[-1, :] = U[-2, :]
+        outflow = SIMULATION_PARAMS.get('outflow_mode', 'zerograd')
+        if outflow == 'kinetic':
+            # Kinetic (group) upwinding BC. A group is INCOMING at a boundary if
+            # its velocity slab points into the domain; with the forced vx=0
+            # boundary (AMR['force_zero_split']) every group is purely vx>=0 or
+            # vx<=0, so the classification is exact. INLET (left, into-domain =
+            # vx>0): incoming = rightward groups (xlo>=0) -> set to freestream
+            # reservoir U0[0]; outgoing -> zero-gradient. OUTLET is handled in
+            # the chain below using outlet_incoming. This is the kinetic-correct
+            # BC: it pins only the incoming half (a restoring force) without the
+            # full-moment over-specification that gives 'dirichlet' its outlet
+            # boundary layer. Reduces to the legacy fixed inlet when the inflow
+            # is fully supersonic (all groups rightward -> inlet_incoming all True).
+            xlo = bounds_list[:, 0]
+            xhi = bounds_list[:, 1]
+            inlet_incoming  = xlo >= 0.0
+            outlet_incoming = xhi <= 0.0
+            U[0,  inlet_incoming] = U0[0,  inlet_incoming]
+            U[0, ~inlet_incoming] = U[1,  ~inlet_incoming]
+        else:
+            U[0, :] = U0[0, :]
+        if outflow == 'dirichlet':
+            # Pin all 5 moments to the RH downstream Maxwellian. Anchors the
+            # drift but OVER-specifies a subsonic outflow (forces the two
+            # outgoing characteristics) -> density boundary layer at the outlet.
+            U[-1, :] = U0[-1, :]
+        elif outflow == 'kinetic':
+            # OUTLET (right, into-domain = vx<0): incoming = leftward groups
+            # (xhi<=0) -> set to the RH downstream reservoir U0[-1]; outgoing
+            # (rightward) -> zero-gradient free outflow. Masks computed in the
+            # inlet block above from the same bounds_list.
+            U[-1,  outlet_incoming] = U0[-1,  outlet_incoming]
+            U[-1, ~outlet_incoming] = U[-2,  ~outlet_incoming]
+        else:  # 'zerograd'
+            U[-1, :] = U[-2, :]
 
         # 2. AMR signal update + decisions, BEFORE collide. Tree's view
         # of the system is cell-summed moments; refit on master grid so
@@ -377,8 +442,8 @@ def run_simulation():
         for i, coll, flux, lam_out, Tx, tau, q in step_dt:
             k1_c[i, :, 0] = coll[0]
             k1_c[i, :, 1] = coll[1]
-            k1_c[i, :, 2] = coll[2]
-            k1_c[i, :, 3] = coll[3]
+            k1_c[i, :, 2] = 0.0#coll[2]
+            k1_c[i, :, 3] = 0.0#coll[3]
             k1_c[i, :, 4] = coll[4]
             F1[i] = flux
             lam_cache[i] = lam_out
@@ -387,8 +452,75 @@ def run_simulation():
             q_hist[i]   = q
 
         # 5. Transport on the same new partition.
-        k1_f = KT_central2(U, F1, numXj, num_groups, dt, dx, bounds_list)
+        k1_f = KT_central2(U, F1, numXj, num_groups, dt, dx, bounds_list, theta,
+                           SIMULATION_PARAMS.get('uniform_a_plus', False))
+
         U += (k1_f + k1_c) * dt
+
+        # --- Realizability limiter (conservative) ----------------------
+        # Forward-Euler can push a (cell, group) out of the realizable set
+        # e*n - |p|^2 >= 0 (negative effective T), which corrupts the cell
+        # temperature and spreads on fine partitions. The earlier "raise e to
+        # the boundary" repair was NON-conservative and self-amplifying: adding
+        # thermal energy grows velocities -> more violations -> more injection
+        # -> runaway (blew domain E to 1e9). Instead project CONSERVATIVELY:
+        #   (1) sub-floor / negative-density groups carry only noise -> collapse
+        #       to a rest state at the floor T (keep n for mass; drop p; e->floor).
+        #   (2) real groups: floor e to the (tiny) thermal minimum, then SHRINK
+        #       |p| onto the realizable boundary holding (n, e) fixed. Shrinking
+        #       directed momentum can only REMOVE spurious KE, so it cannot
+        #       inject energy or run away.
+        # Either way the *stored* state stays realizable -- which guarding only
+        # the fit (generate_regular_samples) never achieved.
+        rho_floor = THRESHOLDS['cell_rho_floor']
+        n_u = U[..., 0]
+        # (1) sub-floor / negative density -> rest state at floor T
+        starved = n_u < rho_floor
+        if starved.any():
+            n_s = np.maximum(n_u[starved], 0.0)
+            rl_dmass += float((n_s - n_u[starved]).sum())
+            rl_eener += float((1.5 * n_s * REAL_T_FLOOR - U[..., 4][starved]).sum())
+            U[..., 0][starved] = n_s
+            U[..., 1][starved] = 0.0
+            U[..., 2][starved] = 0.0
+            U[..., 3][starved] = 0.0
+            U[..., 4][starved] = 1.5 * n_s * REAL_T_FLOOR
+        # (1b) runaway-hot groups -> collapse to rest like starved. Catches the
+        # box-inconsistent blowup the disc>=0 test misses (huge +T, not -T):
+        # T_eff = 2/3*(e/n - |p|^2/n^2) > T_CAP means a non-physical state that
+        # the fit cannot represent and forward-Euler will amplify. Collapse
+        # keeps mass (n), drops directed p, floors e -> removes the spurious
+        # energy before it spreads. Non-conservative by design (that energy is
+        # itself spurious), tracked in rl_hot.
+        n_u  = U[..., 0]
+        real = n_u >= rho_floor
+        with np.errstate(divide='ignore', invalid='ignore'):
+            T_eff = (2.0 / 3.0) * (U[..., 4] / n_u
+                                   - (U[..., 1]**2 + U[..., 2]**2 + U[..., 3]**2) / n_u**2)
+        hot = real & np.isfinite(T_eff) & (T_eff > T_CAP)
+        if hot.any():
+            rl_hot += float((U[..., 4][hot] - 1.5 * n_u[hot] * REAL_T_FLOOR).sum())
+            U[..., 1][hot] = 0.0
+            U[..., 2][hot] = 0.0
+            U[..., 3][hot] = 0.0
+            U[..., 4][hot] = 1.5 * n_u[hot] * REAL_T_FLOOR
+        # (2) real groups: bounded energy floor, then conservative |p| shrink
+        n_u     = U[..., 0]
+        real    = n_u >= rho_floor
+        e_floor = 1.5 * n_u * REAL_T_FLOOR
+        lowE    = real & (U[..., 4] < e_floor)
+        if lowE.any():
+            rl_dener += float((e_floor[lowE] - U[..., 4][lowE]).sum())
+            U[..., 4] = np.where(lowE, e_floor, U[..., 4])
+        p2     = U[..., 1]**2 + U[..., 2]**2 + U[..., 3]**2
+        p2_max = n_u * (U[..., 4] - 1.5 * n_u * REAL_T_FLOOR)     # |p|^2 for T>=T_floor
+        bad    = real & (p2 > p2_max) & (p2 > 0.0)
+        if bad.any():
+            s_full = np.where(bad, np.sqrt(np.maximum(p2_max, 0.0) / np.where(p2 > 0.0, p2, 1.0)), 1.0)
+            rl_pshrink += float((np.sqrt(p2[bad]) * (1.0 - s_full[bad])).sum())
+            U[..., 1] = U[..., 1] * s_full
+            U[..., 2] = U[..., 2] * s_full
+            U[..., 3] = U[..., 3] * s_full
 
         # Carry k1_c forward for next step's AMR signal update.
         k1_c_prev = k1_c
@@ -401,7 +533,11 @@ def run_simulation():
             f2 = 'simulation_data/Tx{}.npy'.format(t + 0)
             with open(f2, 'wb') as file:
                 np.save(file, Tx_hist)
-            print(t * dt, t + 0, f'num_groups={num_groups}')
+            print(t * dt, t + 0, f'num_groups={num_groups}',
+                  f'| realizability repair (cum): +E_floor={rl_dener:.3e} '
+                  f'p_shrunk={rl_pshrink:.3e} starve_dE={rl_eener:.3e} '
+                  f'hot_dE={rl_hot:.3e} '
+                  f'(domain E={float(U[..., 4].sum()):.2f})', flush=True)
 
             f3 = 'simulation_data/tau{}.npy'.format(t + 0)
             with open(f3, 'wb') as file:

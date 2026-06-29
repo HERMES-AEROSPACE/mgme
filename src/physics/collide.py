@@ -95,9 +95,24 @@ def collide(x_sample, y_sample, z_sample, weights, num_valid_samples, bounds_lis
             gyp = 0.5 * g * sin_theta * np.sin(phi)
             gzp = 0.5 * g * cos_theta
         else:
-            gxp = 0.5 * (gx * cos_theta + (sin_theta * (g * gy * np.cos(phi) - gz * gx * np.sin(phi))) / (np.sqrt(gx**2 + gy**2)))
-            gyp = 0.5 * (gy * cos_theta - (sin_theta * (g * gx * np.cos(phi) + gz * gy * np.sin(phi))) / (np.sqrt(gx**2 + gy**2)))
-            gzp = 0.5 * (gz * cos_theta + np.sin(phi) * sin_theta * np.sqrt(gx**2 + gy**2))
+            # Bird's VSS rotation (1994 §2.5) divides by g_perp = sqrt(gx²+gy²).
+            # MGME's structured 31³ sample grid + single y/z group makes
+            # gx=gy=0 collisions routine (every step), so we have to handle
+            # the degeneracy explicitly. In that limit g aligns with z and the
+            # x-y basis of the "g-aligned" frame is arbitrary — pick the lab
+            # axes, which collapses the rotation to the isotropic form (with
+            # the sign of gz preserved so VSS forward-peaking still points
+            # along the original relative velocity).
+            g_perp = np.sqrt(gx**2 + gy**2)
+            if g_perp < 1e-12:
+                sgn = 1.0 if gz >= 0.0 else -1.0
+                gxp = 0.5 * g * sin_theta * np.cos(phi)
+                gyp = 0.5 * g * sin_theta * np.sin(phi)
+                gzp = 0.5 * g * cos_theta * sgn
+            else:
+                gxp = 0.5 * (gx * cos_theta + (sin_theta * (g * gy * np.cos(phi) - gz * gx * np.sin(phi))) / g_perp)
+                gyp = 0.5 * (gy * cos_theta - (sin_theta * (g * gx * np.cos(phi) + gz * gy * np.sin(phi))) / g_perp)
+                gzp = 0.5 * (gz * cos_theta + np.sin(phi) * sin_theta * g_perp)
 
         vx1p = V_x - gxp
         vy1p = V_y - gyp

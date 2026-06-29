@@ -355,6 +355,63 @@ class VelocityGroup:
 
             self.children.append(child)
 
+    def split_at(self, value, dim=0, current_t=0):
+        """Binary split at an EXPLICIT coordinate `value` along `dim`, instead
+        of the midpoint used by split(). Used to force a permanent group
+        boundary at a fixed velocity (e.g. vx=0) so no group straddles it and
+        the kinetic-upwinding BC can classify every group as purely incoming or
+        outgoing. Mirrors split()'s binary child construction but takes child
+        bounds from `_child_bounds(self, side, value, dim)` rather than
+        shadow_bounds (which are pinned at the midpoint). Returns True if the
+        split was performed, False if `value` is not strictly interior to this
+        leaf along `dim` (nothing to do). Children are fit from the leaf's
+        current samples; the driver re-seeds them from cell-summed moments
+        afterwards, so a rough sample split here is fine."""
+        lo, hi = [self.xbounds, self.ybounds, self.zbounds][dim]
+        if not (lo < value < hi):
+            return False
+        samples = [self.x_s, self.y_s, self.z_s]
+        left_mask = samples[dim] < value
+        partition = [
+            (left_mask,  _child_bounds(self, 0, value, dim)),
+            (~left_mask, _child_bounds(self, 1, value, dim)),
+        ]
+        for mask, cb in partition:
+            child = VelocityGroup(
+                bounds      = cb,
+                depth       = self.depth + 1,
+                max_depth   = self.max_depth,
+                created_at  = current_t,
+                split_axes  = self.split_axes,
+                split_mode  = self.split_mode,
+            )
+            child.parent = self
+            if not np.any(mask):
+                child.mu = np.zeros(5)
+                child.is_empty = True
+                self.children.append(child)
+                continue
+            n  = np.sum(self.w[mask])
+            ux = np.sum(self.w[mask] * self.x_s[mask])
+            uy = np.sum(self.w[mask] * self.y_s[mask])
+            uz = np.sum(self.w[mask] * self.z_s[mask])
+            r2 = (self.x_s[mask]**2 + self.y_s[mask]**2
+                  + self.z_s[mask]**2)
+            e  = np.sum(self.w[mask] * r2)
+            child.mu = np.array([n, ux, uy, uz, e])
+            if child.mu[0] < child.n_threshold:
+                child.is_empty = True
+            else:
+                result = fit_maxent_weights(
+                    child.mu, child.xbounds, child.ybounds, child.zbounds, child.lam)
+                if result is None:
+                    child.is_empty = True
+                else:
+                    child.w, child.lam, child.x_s, child.y_s, child.z_s = result
+                    child.update_shadows()
+            self.children.append(child)
+        return True
+
     def accumulate_kl(self):
         """
         Drift signal: KL between (refit on current samples to STALE
