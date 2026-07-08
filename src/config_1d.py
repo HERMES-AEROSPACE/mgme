@@ -3,12 +3,6 @@ import numpy as np
 
 # Velocity space grid parameters
 VELOCITY_SPACE = {
-    # 'num_cx': 106,
-    # 'num_cy': 106,
-    # 'num_cz': 106,
-    # 'cx_range': (-5.0, 5.5),
-    # 'cy_range': (-5.0, 5.5),
-    # 'cz_range': (-5.0, 5.5)
     # Ma=3 sizing: u1≈2.87, u2≈0.96, v_th1≈0.74, v_th2≈1.42 (units of c_ref,
     # c_ref=sqrt(2 R T_ref), T_ref=273; RH gives rho2/rho1=3, T2=1100K). cx
     # covers u2 - ~4*v_th2 ≈ -4.7 to u1 + ~5*v_th1 ≈ 6.6 with pad -> (-5, 7);
@@ -27,28 +21,6 @@ PHYS_SPACE = {
     'xj_range': [-15, 15]
 }
 
-# Group parameters
-GROUP_PARAMS = {
-    # 'ci_cx': np.array([-5.0, -1.0, 0.0, 1.0, 2.0]),
-    # 'cf_cx': np.array([-1.0, 0.0, 1.0, 2.0, 5.5]),
-    # 'group_bounds_cx': np.array([[0, 41], [40, 51], [50, 61], [60, 71], [70, 106]]),
-    # 'ci_cy': np.array([-5.0]), 
-    # 'cf_cy': np.array([5.5]),
-    # 'group_bounds_cy': np.array([[0, 106]]),
-    # 'ci_cz': np.array([-5.0]), 
-    # 'cf_cz': np.array([5.5]),
-    # 'group_bounds_cz': np.array([[0, 106]])
-    'ci_cx': np.array([-15.0, -7.0, 0.0, 6.5]),
-    'cf_cx': np.array([-7.0, 0.0, 6.5, 17.0]),
-    'group_bounds_cx': np.array([[0, 81], [80, 151], [150, 216], [215, 321]]),
-    'ci_cy': np.array([-15.0]), 
-    'cf_cy': np.array([15.0]),
-    'group_bounds_cy': np.array([[0, 106]]),
-    'ci_cz': np.array([-15.0]), 
-    'cf_cz': np.array([15.0]),
-    'group_bounds_cz': np.array([[0, 106]])
-}
-
 # Random simulation parameters
 SIMULATION_PARAMS = {
     'n_coll': 10000,
@@ -58,20 +30,24 @@ SIMULATION_PARAMS = {
     # Per-axis sample-grid resolution for the per-cell maxent fit
     # (generate_regular_samples). Default 31. Raising it shrinks the
     # fit-vs-erf-flux quadrature mismatch (~1/n_fine) at ~n_fine^3 cost.
+    # With analytic_fit: True, determines collision grid spacing.
     'n_fine': 30,
     # If True, fit the maxent dual to the CONTINUOUS (erf) moments over the
     # group box instead of the sample sum -> fit-vs-flux mismatch is exactly
     # zero at any n_fine (the principled cure for the ~0.6% downstream RH
     # deficit; also cheaper). n_fine then only sets collide()'s sample grid.
+    # 2026-06-29 A/B RESULT: analytic_fit=False is UNSTABLE under the kinetic BC
+    # regardless of the KT wave-speed choice — sample-fit runs diverged (limiter
+    # snowballs, domain E ~2x and climbing) well before t=10, while analytic-on
+    # runs ran clean to t=40. The analytic fit is required for
+    # realizability/stability, not just the ~0.6% RH deficit. The wave-speed
+    # choice (uniform vs per-group a_plus) barely mattered, so it was hardcoded
+    # to uniform in KT_central2 and the knob removed.
     'analytic_fit': True,
     # KT central-scheme minmod limiter parameter. theta=1 is most
     # dissipative (TVD), theta=2 is least dissipative (still TVD for the
     # generalized minmod). Lower theta -> smoother, higher -> sharper.
     'theta': 1.0,
-    # Use a single global KT dissipation speed for all groups (see KT_central2).
-    # 2026-06-18: True while testing the 'kinetic' BC, to remove the per-group
-    # a_plus drift confound and isolate the BC effect.
-    'uniform_a_plus': True,
     # Outflow BC mode: 'zerograd' | 'dirichlet' | 'kinetic' (see driver).
     #   'zerograd'  : U[-1]=U[-2] (the default / safety fallback; under-specified
     #                 for subsonic outflow -> drifts).
@@ -87,6 +63,16 @@ SIMULATION_PARAMS = {
     #                 inlet (~all incoming) vs subsonic outlet (mixed). Makes the
     #                 INLET group-dependent too. (Damps drift strongly but a small
     #                 residual remains -- see project_shock_kinetic_bc.)
+    #   'matched'   : like 'kinetic' but the OUTLET incoming groups are pinned to
+    #                 the interior BULK downstream state (median of the deep
+    #                 post-shock cells) instead of the analytic-RH reservoir. The
+    #                 RH reservoir sits ~0.66% above the bulk the interior actually
+    #                 equilibrates to (a non-kinematic closure/quadrature floor);
+    #                 that mismatch is what drives the ~1% outlet density ramp.
+    #                 Matching reservoir->bulk removes the mismatch -> flat plateau
+    #                 (at the bulk value; own-asymptote/shape metrics unaffected).
+    #                 Still pins only the incoming half (well-posed). Inlet identical
+    #                 to 'kinetic'. Overridable at runtime via env MGME_OUTFLOW.
     'outflow_mode': 'kinetic',
 }
 
@@ -131,32 +117,11 @@ AMR = {
     'rate_ema_gamma':           0.9,
     'entropy_coarsen_threshold': 0.005,
     'min_lifetime':             3,
-    # max_depth=0 disables runtime AMR splitting. 2026-05-20: 0 to FREEZE the
-    # partition for the 32-group resolution test (no splits). extra_x_splits
-    # bypasses max_depth, so the 32 explicit groups are still built; only
-    # runtime split/merge is frozen. Restore to 4 for normal AMR runs.
     'max_depth':                4,
     'split_mode':               'binary',
     'split_axes':               [0],
-    # Number of uniform root bisections before the main loop. 2026-05-20: 0
-    # for the 32-group test — the partition is built entirely by
-    # extra_x_splits below, so no uniform pre-split is wanted. (initial_splits=0
-    # alone would leave a single group; extra_x_splits supplies all 32.)
+    # Number of uniform root bisections before the main loop.
     'initial_splits':           2,
-    # Targeted splits along axis 0 at explicit velocity values (v / v_th,1,
-    # same units as CX_LB/CX_UB). Applied after the initial_splits loop; each
-    # target splits whichever current leaf straddles it into [xlo, target] and
-    # [target, xhi]. Bypasses max_depth. Empty list = no targeted splits.
-    # 2026-05-20: 32-group resolution test. 28 fine groups uniformly span the
-    # shock-interior band [-9, 14] (covers the post-shock Maxwellian to ~3σ
-    # and the cold beam at u1≈8.6); 2 coarse groups at each end ([-15,-12,-9]
-    # and [14,16,18]) reach the velocity-domain walls. 31 boundaries -> 32
-    # static groups. Tests whether group resolution alone closes the
-    # shock-thickness gap or whether it plateaus at the closure ceiling.
-    # 'extra_x_splits':           [float(v) for v in sorted(
-    #     [-12.0, -9.0, 14.0, 16.0]
-    #     + list(np.linspace(-9.0, 14.0, 18)[1:-1])
-    # )],
 }
 
 # Master sample grid for the AMR signal machinery (NOT for collide samples).

@@ -14,7 +14,7 @@ from ..amr.shock_amr import (bounds_list_from_leaves, apply_splits,
 import itertools
 from scipy import special
 from joblib import Parallel, delayed, parallel_backend
-import time, sys, cProfile, io, pstats, csv
+import time, sys, cProfile, io, pstats, csv, os
 from numba import types
 from scipy.stats import qmc
 from matplotlib import pyplot as plt
@@ -91,7 +91,7 @@ def run_simulation():
 
     # Set up time step and simulation parameters.
     cfl = SIMULATION_PARAMS['cfl']
-    t_end = SIMULATION_PARAMS['t_end']
+    t_end = float(os.environ.get('MGME_TEND', SIMULATION_PARAMS['t_end']))
     theta = SIMULATION_PARAMS['theta']
     T_local = T2 / T_ref   # downstream temperature, nondimensional
     T_d = 273 / T_ref           # reference temperature used to calculate species diameter
@@ -153,7 +153,12 @@ def run_simulation():
         plt.plot(cy_vec, np.trapezoid(np.trapezoid(n_val[-1] * f[-1], cz_vec, axis=2), cx_vec, axis=0))
         plt.savefig('plots/icdist.pdf')
 
-    initial_f = 'simulation_data/U{}.npy'.format(0)
+    # Output dir: overridable via MGME_OUTDIR so an A/B run writes to a
+    # separate directory instead of clobbering the default simulation_data/.
+    outdir = os.environ.get('MGME_OUTDIR', 'simulation_data')
+    os.makedirs(outdir, exist_ok=True)
+
+    initial_f = os.path.join(outdir, 'U{}.npy'.format(0))
     with open(initial_f, 'wb') as file:
         np.save(file, U)
 
@@ -332,10 +337,17 @@ def run_simulation():
     rl_pshrink = 0.0    # cumulative |p| removed by the conservative momentum shrink
     rl_hot     = 0.0    # cumulative energy removed by collapsing runaway-hot groups
 
+    # Bulk-median window for the 'matched' outlet reservoir: median over the
+    # BULK_WIN deep post-shock cells that END TRIM_BC cells before the outlet
+    # (skips the reservoir cell itself). Matches the diagnostic scripts' bulk def.
+    MATCH_TRIM_BC, MATCH_BULK_WIN = 5, 25
+
     for t in range(1, n_iters):
         # 1. Boundary conditions (use current U shape).
-        outflow = SIMULATION_PARAMS.get('outflow_mode', 'zerograd')
-        if outflow == 'kinetic':
+        # outflow_mode overridable at runtime via env MGME_OUTFLOW (A/B without
+        # editing the committed config).
+        outflow = os.environ.get('MGME_OUTFLOW', SIMULATION_PARAMS.get('outflow_mode', 'zerograd'))
+        if outflow in ('kinetic', 'matched'):
             # Kinetic (group) upwinding BC. A group is INCOMING at a boundary if
             # its velocity slab points into the domain; with the forced vx=0
             # boundary (AMR['force_zero_split']) every group is purely vx>=0 or
@@ -366,6 +378,18 @@ def run_simulation():
             # (rightward) -> zero-gradient free outflow. Masks computed in the
             # inlet block above from the same bounds_list.
             U[-1,  outlet_incoming] = U0[-1,  outlet_incoming]
+            U[-1, ~outlet_incoming] = U[-2,  ~outlet_incoming]
+        elif outflow == 'matched':
+            # Matched-reservoir OUTLET: identical to 'kinetic' except the incoming
+            # (leftward) groups are pinned to the INTERIOR BULK downstream state
+            # (per-group median over the deep post-shock window) instead of the
+            # analytic-RH reservoir U0[-1]. Removes the reservoir(RH)-vs-bulk(~0.66%
+            # low) mismatch that drives the outlet density ramp -> flat plateau,
+            # while still pinning only the incoming half (well-posed). The window
+            # excludes the last MATCH_TRIM_BC cells (the reservoir boundary layer).
+            bulk = np.median(U[-(MATCH_TRIM_BC + MATCH_BULK_WIN):-MATCH_TRIM_BC],
+                             axis=0)                      # (num_groups, 5)
+            U[-1,  outlet_incoming] = bulk[outlet_incoming]
             U[-1, ~outlet_incoming] = U[-2,  ~outlet_incoming]
         else:  # 'zerograd'
             U[-1, :] = U[-2, :]
@@ -452,8 +476,7 @@ def run_simulation():
             q_hist[i]   = q
 
         # 5. Transport on the same new partition.
-        k1_f = KT_central2(U, F1, numXj, num_groups, dt, dx, bounds_list, theta,
-                           SIMULATION_PARAMS.get('uniform_a_plus', False))
+        k1_f = KT_central2(U, F1, numXj, num_groups, dt, dx, bounds_list, theta)
 
         U += (k1_f + k1_c) * dt
 
@@ -526,11 +549,11 @@ def run_simulation():
         k1_c_prev = k1_c
 
         if t % 50 == 0:
-            f1 = 'simulation_data/U{}.npy'.format(t + 0)
+            f1 = os.path.join(outdir, 'U{}.npy'.format(t + 0))
             with open(f1, 'wb') as file:
                 np.save(file, U)
 
-            f2 = 'simulation_data/Tx{}.npy'.format(t + 0)
+            f2 = os.path.join(outdir, 'Tx{}.npy'.format(t + 0))
             with open(f2, 'wb') as file:
                 np.save(file, Tx_hist)
             print(t * dt, t + 0, f'num_groups={num_groups}',
@@ -539,17 +562,17 @@ def run_simulation():
                   f'hot_dE={rl_hot:.3e} '
                   f'(domain E={float(U[..., 4].sum()):.2f})', flush=True)
 
-            f3 = 'simulation_data/tau{}.npy'.format(t + 0)
+            f3 = os.path.join(outdir, 'tau{}.npy'.format(t + 0))
             with open(f3, 'wb') as file:
                 np.save(file, tau_hist)
 
-            f4 = 'simulation_data/q{}.npy'.format(t + 0)
+            f4 = os.path.join(outdir, 'q{}.npy'.format(t + 0))
             with open(f4, 'wb') as file:
                 np.save(file, q_hist)
 
             # Per-step leaf partition — lets collision_diagnostic.py
             # reconstruct collide()/KT_central2() offline from a saved U.
-            f5 = 'simulation_data/bounds{}.npy'.format(t + 0)
+            f5 = os.path.join(outdir, 'bounds{}.npy'.format(t + 0))
             with open(f5, 'wb') as file:
                 np.save(file, bounds_list)
 
