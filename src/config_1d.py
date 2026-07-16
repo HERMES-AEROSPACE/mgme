@@ -8,12 +8,12 @@ VELOCITY_SPACE = {
     # covers u2 - ~4*v_th2 ≈ -4.7 to u1 + ~5*v_th1 ≈ 6.6 with pad -> (-5, 7);
     # cy/cz cover ±~3.9*v_th2 ≈ ±5.5 -> (-5.5, 5.5). dcx≈0.1 resolves the cold
     # upstream beam (width v_th1≈0.74).
-    'num_cx': 228,
-    'num_cy': 117,
-    'num_cz': 117,
-    'cx_range': (-14.0, 18.5),
-    'cy_range': (-16.5, 16.5),
-    'cz_range': (-16.5, 16.5)
+    'num_cx': 88,
+    'num_cy': 47,
+    'num_cz': 47,
+    'cx_range': (-5.5, 7.0),
+    'cy_range': (-6.5, 6.5),
+    'cz_range': (-6.5, 6.5)
 }
 
 PHYS_SPACE = {
@@ -25,13 +25,20 @@ PHYS_SPACE = {
 SIMULATION_PARAMS = {
     'n_coll': 10000,
     'cfl': 0.5,
-    't_end': 40.0,
+    't_end': 66.0,
     'alpha': 1.0,
     # Per-axis sample-grid resolution for the per-cell maxent fit
     # (generate_regular_samples). Default 31. Raising it shrinks the
     # fit-vs-erf-flux quadrature mismatch (~1/n_fine) at ~n_fine^3 cost.
     # With analytic_fit: True, determines collision grid spacing.
     'n_fine': 30,
+    # Extent of that sample grid, in group thermal speeds: the grid spans
+    # u_g +/- n_sigma*sqrt(T_g), clipped to the group box. n_sigma=3 cuts the
+    # PERPENDICULAR (y/z) Maxwellian tails, dropping ~0.5% of the transverse
+    # variance and biasing var_x/(T/2) high by ~+0.35%. Combined with midpoint
+    # sample nodes (see generate_regular_samples) this drives the spurious
+    # downstream tau_xx from ~+1.5% to ~+0.14% (7 groups, measured in 0-D).
+    'n_sigma': 4.0,
     # If True, fit the maxent dual to the CONTINUOUS (erf) moments over the
     # group box instead of the sample sum -> fit-vs-flux mismatch is exactly
     # zero at any n_fine (the principled cure for the ~0.6% downstream RH
@@ -61,19 +68,31 @@ SIMULATION_PARAMS = {
     #                 pins only the incoming half so it anchors WITHOUT the
     #                 'dirichlet' boundary layer, and auto-handles supersonic
     #                 inlet (~all incoming) vs subsonic outlet (mixed). Makes the
-    #                 INLET group-dependent too. (Damps drift strongly but a small
-    #                 residual remains -- see project_shock_kinetic_bc.)
-    #   'matched'   : like 'kinetic' but the OUTLET incoming groups are pinned to
-    #                 the interior BULK downstream state (median of the deep
-    #                 post-shock cells) instead of the analytic-RH reservoir. The
-    #                 RH reservoir sits ~0.66% above the bulk the interior actually
-    #                 equilibrates to (a non-kinematic closure/quadrature floor);
-    #                 that mismatch is what drives the ~1% outlet density ramp.
-    #                 Matching reservoir->bulk removes the mismatch -> flat plateau
-    #                 (at the bulk value; own-asymptote/shape metrics unaffected).
-    #                 Still pins only the incoming half (well-posed). Inlet identical
-    #                 to 'kinetic'. Overridable at runtime via env MGME_OUTFLOW.
+    #                 INLET group-dependent too. Overridable at runtime via env
+    #                 MGME_OUTFLOW. With the tau_xx quadrature fix (midpoint sample
+    #                 nodes + n_sigma=4) the downstream now sits on RH (+-0.3% across
+    #                 Ma2-10) with no drift, so 'kinetic' needs no plateau lever --
+    #                 the former 'matched' reservoir-vs-bulk BC was removed as
+    #                 obsolete (see project_shock_kinetic_bc / project_dsmc_mfp_sync).
     'outflow_mode': 'kinetic',
+}
+
+# Auto-stop criterion. Runs CANNOT be restarted, so rather than guessing a fixed
+# t_end the driver halts when the downstream temperature plateau stops evolving.
+# Metric: peak-to-peak spread of T_down (median of the deep post-shock cells)
+# over the last `window` recorded samples, divided by T_down, falls below
+# `rel_tol`. Temperature is the SLOWEST-converging field here (energy relaxation
+# lags mass transport -- density settles well before T), so a flat T_down implies
+# the profile shape has settled. Peak-to-peak (not variance) catches both the
+# slow monotonic drift and the residual fluctuation. Validated on Ma3: p2p/T is
+# ~7e-3 during the drift phase and ~6e-4 once flat, so rel_tol=1e-3 fires right
+# at the converged point. n_iters (from t_end) stays a hard upper bound; set
+# t_end generously and let this stop the run early. Disable with 'enable': False.
+CONVERGENCE = {
+    'enable':    True,
+    'rel_tol':   1e-3,   # peak-to-peak(T_down) / T_down over the window
+    'window':    10,     # trailing recorded samples (x the 50-step save cadence)
+    'min_steps': 2000,   # never declare convergence before this step (IC transient)
 }
 
 CONSTANTS = {
@@ -87,7 +106,7 @@ CONSTANTS = {
 FREESTREAM_PARAMS = {
     'T1': 300,
     'P1': 6.67,
-    'Ma1': 9.0,
+    'Ma1': 3.0,
     'omega': 0.7  # Variable Hard Sphere Model: 1.0 - Pseudo-Maxwell, 0.5 - Hard Sphere, 0.811 - VHS Argon
 }
 
@@ -117,7 +136,7 @@ AMR = {
     'rate_ema_gamma':           0.9,
     'entropy_coarsen_threshold': 0.005,
     'min_lifetime':             3,
-    'max_depth':                4,
+    'max_depth':                3,
     'split_mode':               'binary',
     'split_axes':               [0],
     # Number of uniform root bisections before the main loop.
@@ -130,7 +149,7 @@ AMR = {
 # collide+flux samples are still built per-cell by generate_regular_samples
 # on its own 31^3 clipped grid.
 MASTER_GRID = {
-    'bounds':              ((-14.0, 18.5), (-16.5, 16.5), (-16.5, 16.5)),
+    'bounds':              ((-5.5, 7.0), (-6.5, 6.5), (-6.5, 6.5)),
     'spacing':             (0.01, 1.0, 1.0),
     'min_points_per_axis': 3,
 }

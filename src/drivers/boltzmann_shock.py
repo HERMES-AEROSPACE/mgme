@@ -7,7 +7,7 @@ from ..physics.grid import calculate_velocity_grid
 from ..physics.collide import collide
 from ..config_1d import (CONSTANTS, FREESTREAM_PARAMS, PHYS_SPACE,
                           VELOCITY_SPACE, SIMULATION_PARAMS, AMR, MASTER_GRID,
-                          THRESHOLDS)
+                          THRESHOLDS, CONVERGENCE)
 from ..amr import VelocityGroup, fit_maxent_weights
 from ..amr.shock_amr import (bounds_list_from_leaves, apply_splits,
                               apply_coarsens)
@@ -93,6 +93,12 @@ def run_simulation():
     cfl = SIMULATION_PARAMS['cfl']
     t_end = float(os.environ.get('MGME_TEND', SIMULATION_PARAMS['t_end']))
     theta = SIMULATION_PARAMS['theta']
+    # KT dissipation-speed A/B knobs (env-overridable, no committed-config change):
+    #   MGME_APLUS_MODE = 'uniform' (default) | 'pergroup'
+    #   MGME_APLUS_SCALE = float multiplier on a_plus (default 1.0)
+    aplus_uniform = os.environ.get('MGME_APLUS_MODE', 'uniform') != 'pergroup'
+    aplus_scale = float(os.environ.get('MGME_APLUS_SCALE', '1.0'))
+    print(f'KT a_plus: {"uniform" if aplus_uniform else "PER-GROUP"} scale={aplus_scale}')
     T_local = T2 / T_ref   # downstream temperature, nondimensional
     T_d = 273 / T_ref           # reference temperature used to calculate species diameter
     v_max = np.max([np.abs(CX_UB), np.abs(CX_LB)])
@@ -108,8 +114,14 @@ def run_simulation():
     print('Time step:', dt)
     print('dx:', dx)
 
-    transition_start = -5
-    transition_end = 5
+    # IC cosine-ramp span. Kept well inside xj_range so the inlet/outlet BC
+    # cells sit on the pure freestream/RH states (not mid-ramp). Widened from
+    # +/-5 to +/-10: the blended ramp is not a consistent shock state, so the
+    # solver must relax it during startup; a narrower ramp gives sharper startup
+    # fluxes that, at finer dx (num_xj high), push groups past T_CAP into
+    # runaway-hot realizability collapses. Wider ramp halves the startup gradient.
+    transition_start = -10
+    transition_end = 10
     ramp_length = transition_end - transition_start
 
     t_ramp = (xj_vec - transition_start) / ramp_length
@@ -291,7 +303,7 @@ def run_simulation():
 
     def step(i, U_i, bounds_list, num_groups, CX_LB, CX_UB, CY_LB, CY_UB, CZ_LB, CZ_UB, key_type, sigma_coeff_hat, omega, alpha, lam_cache_i):
         # Calculate weights through optimization.
-        weights, num_valid_samples, lam_out, x_s, y_s, z_s, offsets = generate_regular_samples(i, U_i, num_groups, bounds_list, lam_cache_i, n_fine=SIMULATION_PARAMS['n_fine'], analytic_fit=SIMULATION_PARAMS['analytic_fit'])
+        weights, num_valid_samples, lam_out, x_s, y_s, z_s, offsets = generate_regular_samples(i, U_i, num_groups, bounds_list, lam_cache_i, n_sigma=SIMULATION_PARAMS['n_sigma'], n_fine=SIMULATION_PARAMS['n_fine'], analytic_fit=SIMULATION_PARAMS['analytic_fit'])
 
         # Advance the collision and flux forward.
         coll = collide(x_s, y_s, z_s, weights, num_valid_samples, bounds_list, num_groups, \
@@ -337,17 +349,17 @@ def run_simulation():
     rl_pshrink = 0.0    # cumulative |p| removed by the conservative momentum shrink
     rl_hot     = 0.0    # cumulative energy removed by collapsing runaway-hot groups
 
-    # Bulk-median window for the 'matched' outlet reservoir: median over the
-    # BULK_WIN deep post-shock cells that END TRIM_BC cells before the outlet
-    # (skips the reservoir cell itself). Matches the diagnostic scripts' bulk def.
-    MATCH_TRIM_BC, MATCH_BULK_WIN = 5, 25
+    # Convergence auto-stop: rolling history of the downstream T plateau (see
+    # CONVERGENCE in config_1d). Runs can't be restarted, so we halt when T_down
+    # stops evolving rather than at a fixed t_end.
+    Tdown_hist = []
 
     for t in range(1, n_iters):
         # 1. Boundary conditions (use current U shape).
         # outflow_mode overridable at runtime via env MGME_OUTFLOW (A/B without
         # editing the committed config).
         outflow = os.environ.get('MGME_OUTFLOW', SIMULATION_PARAMS.get('outflow_mode', 'zerograd'))
-        if outflow in ('kinetic', 'matched'):
+        if outflow == 'kinetic':
             # Kinetic (group) upwinding BC. A group is INCOMING at a boundary if
             # its velocity slab points into the domain; with the forced vx=0
             # boundary (AMR['force_zero_split']) every group is purely vx>=0 or
@@ -378,18 +390,6 @@ def run_simulation():
             # (rightward) -> zero-gradient free outflow. Masks computed in the
             # inlet block above from the same bounds_list.
             U[-1,  outlet_incoming] = U0[-1,  outlet_incoming]
-            U[-1, ~outlet_incoming] = U[-2,  ~outlet_incoming]
-        elif outflow == 'matched':
-            # Matched-reservoir OUTLET: identical to 'kinetic' except the incoming
-            # (leftward) groups are pinned to the INTERIOR BULK downstream state
-            # (per-group median over the deep post-shock window) instead of the
-            # analytic-RH reservoir U0[-1]. Removes the reservoir(RH)-vs-bulk(~0.66%
-            # low) mismatch that drives the outlet density ramp -> flat plateau,
-            # while still pinning only the incoming half (well-posed). The window
-            # excludes the last MATCH_TRIM_BC cells (the reservoir boundary layer).
-            bulk = np.median(U[-(MATCH_TRIM_BC + MATCH_BULK_WIN):-MATCH_TRIM_BC],
-                             axis=0)                      # (num_groups, 5)
-            U[-1,  outlet_incoming] = bulk[outlet_incoming]
             U[-1, ~outlet_incoming] = U[-2,  ~outlet_incoming]
         else:  # 'zerograd'
             U[-1, :] = U[-2, :]
@@ -476,7 +476,8 @@ def run_simulation():
             q_hist[i]   = q
 
         # 5. Transport on the same new partition.
-        k1_f = KT_central2(U, F1, numXj, num_groups, dt, dx, bounds_list, theta)
+        k1_f = KT_central2(U, F1, numXj, num_groups, dt, dx, bounds_list, theta,
+                           aplus_uniform, aplus_scale)
 
         U += (k1_f + k1_c) * dt
 
@@ -575,6 +576,26 @@ def run_simulation():
             f5 = os.path.join(outdir, 'bounds{}.npy'.format(t + 0))
             with open(f5, 'wb') as file:
                 np.save(file, bounds_list)
+
+            # ---- Convergence auto-stop on the downstream T plateau ----
+            if CONVERGENCE.get('enable', False):
+                cc = U.sum(axis=1)
+                nn = cc[:, 0]
+                ux = cc[:, 1] / nn
+                TT = 2.0 / 3.0 * (cc[:, 4] / nn - ux**2)   # scalar T per cell
+                T_down = float(np.median(TT[-25:-5]))       # deep post-shock, skip BC
+                Tdown_hist.append(T_down)
+                w = CONVERGENCE['window']
+                if t >= CONVERGENCE['min_steps'] and len(Tdown_hist) >= w:
+                    recent = Tdown_hist[-w:]
+                    rel = (max(recent) - min(recent)) / abs(T_down)
+                    print(f'  [conv] T_down={T_down:.4f}  p2p/T(last {w})={rel:.2e}'
+                          f'  tol={CONVERGENCE["rel_tol"]:.0e}', flush=True)
+                    if rel < CONVERGENCE['rel_tol']:
+                        print(f'*** CONVERGED at step {t} (t={t*dt:.2f}): T_down '
+                              f'plateau flat to p2p/T={rel:.2e} over {w*50} steps '
+                              f'***', flush=True)
+                        break
 
 if __name__ == '__main__':
     run_simulation()

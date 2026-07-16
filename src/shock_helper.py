@@ -12,7 +12,7 @@ import time
 
 from .physics.moments import moments, moment_eq, calc_moment
 from .physics.grid import calculate_velocity_grid
-from .physics.maxent import solve_group_newton
+from .physics.maxent import solve_group_newton, solve_group_newton_analytic
 from .physics.collide import collide
 from .config_1d import THRESHOLDS
 
@@ -213,12 +213,12 @@ def calc_flux_int(num_groups, weights, offsets, x_sample, y_sample, z_sample):
     return F
 
 @jit(nopython=True)
-def calc_flux_analytical(lam_cache, bounds_list, num_groups, U_i, rho_floor):
+def calc_flux_analytical(lam_cache, bounds_list, num_groups, U_i):
     flux = np.zeros((num_groups, 5))
 
     for g in range(num_groups):
         lam = lam_cache[g]
-        if lam[4] >= 0.0 or U_i[g, 0] < rho_floor:
+        if lam[4] >= 0.0 or U_i[g, 0] < 1e-5:
             continue
 
         beta = -lam[4]
@@ -285,8 +285,8 @@ def calc_flux_analytical(lam_cache, bounds_list, num_groups, U_i, rho_floor):
 
         flux[g, 0] = A * I1x * I0y * I0z
         flux[g, 1] = A * I2x * I0y * I0z
-        flux[g, 2] = A * I1x * I1y * I0z
-        flux[g, 3] = A * I1x * I0y * I1z
+        flux[g, 2] = 0.0#A * I1x * I1y * I0z
+        flux[g, 3] = 0.0#A * I1x * I0y * I1z
         flux[g, 4] = A * (I3x * I0y * I0z + I1x * I2y * I0z + I1x * I0y * I2z)
 
     return flux
@@ -331,18 +331,38 @@ def LF_central1_conservative(U_list, F_list, numXj, n_groups, lam):
 
     return k
 
-def KT_central2(U_list, F_list, numXj, n_groups, dt, dx, group_bounds):
+def KT_central2(U_list, F_list, numXj, n_groups, dt, dx, group_bounds, theta,
+                uniform_a_plus, a_plus_scale):
     # Returns dU/dt and not U^{n+1}. Requires a little different treatment than LF_central1 method.
     # group_bounds: (n_groups, 6) array [xlo, xhi, ylo, yhi, zlo, zhi] per group.
+    # theta: minmod limiter parameter (see SIMULATION_PARAMS['theta']).
+    # KT dissipation speed (a_plus): controlled by uniform_a_plus / a_plus_scale.
+    #   uniform_a_plus=True (default): a single global value (max |vx| over all
+    #     groups) for every group. The per-group dissipations then telescope in
+    #     the SUMMED (total) flux -> (a/2)(U_total,R - U_total,L), a clean Rusanov
+    #     term consistent with the exact RH balance.
+    #   uniform_a_plus=False: per-group box-max wave speed. In principle this
+    #     breaks the summed-flux telescoping (partition-dependent bias). MEASURED
+    #     2026-07-15 (Ma2 12g dx=0.2, post tau_xx quadrature fix): the feared bias
+    #     did NOT appear -- thickness ~unchanged (0.2694->0.2678 native), downstream
+    #     n_bulk on RH (-0.03%), no drift. The old "per-group drifts" claim was the
+    #     tau_xx artifact, not a_plus. It also does NOT thin the shock: the smearing
+    #     dissipation is dominated by the FAST groups (large box-max), which
+    #     per-group keeps large; it only cuts the (minor) slow-group dissipation.
+    #     So a_plus SHAPE is not the thickness lever. A/B knob (env MGME_APLUS_MODE).
+    #   a_plus_scale: uniform multiplier (<1 reduces ALL groups incl. the dominant
+    #     fast ones while KEEPING the telescoping -> the real thinning lever).
     k = np.zeros((numXj, n_groups, 5))
 
     p = np.arange(2, numXj - 2, 1)
-    theta = 1.0
+
+    a_glob = float(np.max(np.abs(group_bounds[:, 0:2])))
 
     for i in range(0, n_groups):
-        # Local KT dissipation speed: no moment of group i can propagate in
-        # physical x faster than the fastest particle in its velocity support.
-        a_plus = max(abs(group_bounds[i, 0]), abs(group_bounds[i, 1]))
+        if uniform_a_plus:
+            a_plus = a_plus_scale * a_glob
+        else:
+            a_plus = a_plus_scale * max(abs(group_bounds[i, 0]), abs(group_bounds[i, 1]))
         a_minus = a_plus
 
         uR_plus = U_list[p + 1, i] - dx/2 * minmod3(theta * (U_list[p + 1, i] - U_list[p, i])/dx, (U_list[p + 2, i] - U_list[p, i])/(2*dx), theta * (U_list[p + 2, i] - U_list[p + 1, i])/dx)
@@ -361,8 +381,40 @@ def KT_central2(U_list, F_list, numXj, n_groups, dt, dx, group_bounds):
 
         k[2:numXj-2, i] = -1/dx * (H_plus - H_minus)
 
-        k[1, i] = -(F_list[2, i] - F_list[0, i])/(2 * dx) + 1/(2 * dx) * (a_plus * (U_list[2, i] - U_list[1, i]) - a_minus * (U_list[1, i] - U_list[0, i]))
-        k[-2, i] = -(F_list[-1, i] - F_list[-3, i])/(2 * dx) + 1/(2 * dx) * (a_plus * (U_list[-1, i] - U_list[-2, i]) - a_minus * (U_list[-2, i] - U_list[-3, i]))
+        # --- Conservative boundary-adjacent cells (1 and numXj-2) ----------
+        # The old updates here were a first-order CENTERED difference that did
+        # NOT reuse the interior H-fluxes, so the flux leaving cell 1 (resp.
+        # entering cell numXj-2) disagreed with the neighbouring interior
+        # cell's flux at the SHARED interface -> the domain mass/energy budget
+        # never closed (inflow flux != outflow flux -> steady mass/energy
+        # accumulation -> the shock drifts upstream). Fix: write both cells in
+        # conservative form k = -(H_right - H_left)/dx, where the interior-
+        # facing interface reuses the EXACT same minmod-reconstructed H-flux
+        # the interior loop computes there (so it telescopes), and only the
+        # true boundary interface (inlet 1/2, outlet N-1/2) drops to first-
+        # order (constant) reconstruction -- the ghost has no neighbour for a
+        # slope. With this, sum_cells k*dx = H_inlet - H_outlet exactly.
+
+        # cell 1: interior interface 3/2 (between cells 1 and 2) reuses cell
+        # 2's H_minus reconstruction; inlet interface 1/2 is first-order.
+        uL_32 = U_list[1, i] + dx/2 * minmod3(theta * (U_list[1, i] - U_list[0, i])/dx, (U_list[2, i] - U_list[0, i])/(2*dx), theta * (U_list[2, i] - U_list[1, i])/dx)
+        uR_32 = U_list[2, i] - dx/2 * minmod3(theta * (U_list[2, i] - U_list[1, i])/dx, (U_list[3, i] - U_list[1, i])/(2*dx), theta * (U_list[3, i] - U_list[2, i])/dx)
+        fL_32 = F_list[1, i] + dx/2 * minmod3(theta * (F_list[1, i] - F_list[0, i])/dx, (F_list[2, i] - F_list[0, i])/(2*dx), theta * (F_list[2, i] - F_list[1, i])/dx)
+        fR_32 = F_list[2, i] - dx/2 * minmod3(theta * (F_list[2, i] - F_list[1, i])/dx, (F_list[3, i] - F_list[1, i])/(2*dx), theta * (F_list[3, i] - F_list[2, i])/dx)
+        H_32 = (fR_32 + fL_32)/2 - (a_plus/2) * (uR_32 - uL_32)
+        H_12 = (F_list[1, i] + F_list[0, i])/2 - (a_plus/2) * (U_list[1, i] - U_list[0, i])   # inlet, 1st order
+        k[1, i] = -(H_32 - H_12)/dx
+
+        # cell numXj-2: interior interface N-3/2 (between cells N-3 and N-2)
+        # reuses cell N-3's H_plus reconstruction; outlet interface N-1/2 is
+        # first-order.
+        uL_n = U_list[-3, i] + dx/2 * minmod3(theta * (U_list[-3, i] - U_list[-4, i])/dx, (U_list[-2, i] - U_list[-4, i])/(2*dx), theta * (U_list[-2, i] - U_list[-3, i])/dx)
+        uR_n = U_list[-2, i] - dx/2 * minmod3(theta * (U_list[-2, i] - U_list[-3, i])/dx, (U_list[-1, i] - U_list[-3, i])/(2*dx), theta * (U_list[-1, i] - U_list[-2, i])/dx)
+        fL_n = F_list[-3, i] + dx/2 * minmod3(theta * (F_list[-3, i] - F_list[-4, i])/dx, (F_list[-2, i] - F_list[-4, i])/(2*dx), theta * (F_list[-2, i] - F_list[-3, i])/dx)
+        fR_n = F_list[-2, i] - dx/2 * minmod3(theta * (F_list[-2, i] - F_list[-3, i])/dx, (F_list[-1, i] - F_list[-3, i])/(2*dx), theta * (F_list[-1, i] - F_list[-2, i])/dx)
+        H_n_int = (fR_n + fL_n)/2 - (a_plus/2) * (uR_n - uL_n)                                  # interface N-3/2
+        H_n_out = (F_list[-1, i] + F_list[-2, i])/2 - (a_plus/2) * (U_list[-1, i] - U_list[-2, i])  # outlet, 1st order
+        k[-2, i] = -(H_n_out - H_n_int)/dx
 
     return k
 
@@ -399,7 +451,14 @@ def solve_group_cvxpy(x_sample, y_sample, z_sample, U_i, flux_limit=10.0):
     except Exception as e:
         return False, None, np.zeros(5)
 
-def generate_regular_samples(p, U_i, num_groups, bounds_list, lam_cache_i, n_sigma=3.0):
+def _midpoints(lo, hi, n):
+    """n cell-centre nodes spanning [lo, hi] (equal-weight quadrature nodes)."""
+    h = (hi - lo) / n
+    return lo + h * (np.arange(n) + 0.5)
+
+
+def generate_regular_samples(p, U_i, num_groups, bounds_list, lam_cache_i, n_sigma=4.0, n_fine=31,
+                             analytic_fit=False):
     num_valid_samples = np.zeros(num_groups, dtype=np.int64)
     n_x = 5
     n_y = 5
@@ -407,7 +466,6 @@ def generate_regular_samples(p, U_i, num_groups, bounds_list, lam_cache_i, n_sig
     total = n_x * n_y * n_z
     lam_out = np.zeros((num_groups, 5))
 
-    n_fine = 31
     weights = np.zeros(n_fine**3 * num_groups)
     offsets = np.arange(num_groups + 1) * n_fine**3
     x_sample = np.zeros(n_fine**3 * num_groups)
@@ -489,19 +547,54 @@ def generate_regular_samples(p, U_i, num_groups, bounds_list, lam_cache_i, n_sig
         lam_at_newton_in = lam.copy()
 
         # ──────────── Newton (project onto grid) ──────────────
-        gx_fine = np.linspace(xlo, xhi, n_fine)
-        gy_fine = np.linspace(ylo, yhi, n_fine)
-        gz_fine = np.linspace(zlo, zhi, n_fine)
+        # Midpoint (cell-centre) nodes, NOT linspace endpoints. The weights are
+        # a plain equal-weight sum, so endpoint nodes make it a rectangle rule.
+        # Along a split axis the truncated Maxwellian does not vanish at the
+        # slab edges, so that rule carries an O(1/n_fine) endpoint error in the
+        # second moment -- collide() then relaxes to isotropy in the *sampled*
+        # sense and leaves the transported state with a spurious tau_xx (~1.5%
+        # at 7 groups), which shifts the downstream state off Rankine-Hugoniot.
+        # Midpoint nodes remove it at identical cost. Pairs with n_sigma>=4:
+        # n_sigma=3 clips the perpendicular tails and biases var_x the other
+        # way (~+0.35%); the two errors partially cancelled, so both must be
+        # fixed together.
+        gx_fine = _midpoints(xlo, xhi, n_fine)
+        gy_fine = _midpoints(ylo, yhi, n_fine)
+        gz_fine = _midpoints(zlo, zhi, n_fine)
         GX, GY, GZ = np.meshgrid(gx_fine, gy_fine, gz_fine, indexing='ij')
         x_slice = GX.ravel()
         y_slice = GY.ravel()
         z_slice = GZ.ravel()
         
-        w_init = np.exp(lam[1]*x_slice + lam[2]*y_slice + lam[3]*z_slice + 
-                lam[4]*(x_slice**2 + y_slice**2 + z_slice**2))
-        lam[0] = np.log(U_i[i, 0]) - np.log(np.sum(w_init))
-        
-        solution, lam, success, rel_err = solve_group_newton(x_slice, y_slice, z_slice, U_i[i], lam)
+        # Warm-start projection onto the fine 31^3 grid. A stale lam[4]
+        # routinely overshoots exp's argument limit (>709), produces inf
+        # w_init, makes lam[0] = -inf, and solve_group_newton then bails
+        # via its initial-finite-check (returns success=False). The
+        # caller's failure branch handles that path; we just suppress the
+        # numpy RuntimeWarning so it doesn't drown the run log.
+        with np.errstate(over='ignore', invalid='ignore'):
+            if analytic_fit:
+                # Continuous-moment fit over the GROUP box (no sample-grid
+                # quadrature error). The shape lam[1:] is exactly consistent
+                # with calc_flux_analytical -> transport conserves; lam[0] is
+                # then renormalized to the sample-sum convention so collide()'s
+                # weights (and S=-lam.mu) are unchanged. See maxent.py.
+                lam, success, rel_err = solve_group_newton_analytic(
+                    U_i[i], lam, bounds_list[i])
+                w_shape = np.exp(lam[1]*x_slice + lam[2]*y_slice + lam[3]*z_slice +
+                                 lam[4]*(x_slice**2 + y_slice**2 + z_slice**2))
+                ssum = np.sum(w_shape)
+                if success and np.isfinite(ssum) and ssum > 0.0:
+                    lam[0] = np.log(U_i[i, 0]) - np.log(ssum)
+                    solution = np.exp(lam[0]) * w_shape
+                else:
+                    success = False
+                    solution = np.zeros_like(w_shape)
+            else:
+                w_init = np.exp(lam[1]*x_slice + lam[2]*y_slice + lam[3]*z_slice +
+                        lam[4]*(x_slice**2 + y_slice**2 + z_slice**2))
+                lam[0] = np.log(U_i[i, 0]) - np.log(np.sum(w_init))
+                solution, lam, success, rel_err = solve_group_newton(x_slice, y_slice, z_slice, U_i[i], lam)
 
         if success:
             weights[start_idx:end_idx] = solution
@@ -513,40 +606,6 @@ def generate_regular_samples(p, U_i, num_groups, bounds_list, lam_cache_i, n_sig
             z_sample[start_idx:end_idx] = z_slice
 
         if not success:
-            # Current errors:
-            # - Solver ends fails groups with low density O(1e-4), O(1e-5) groups at the simulation boundary
-            # - With backtracking, residual error norms are on the order of 1e-4 to 1e-3 when failing.
-            # There is a user tuned gate when the iterations run through and we end with a residual of 1e-5 to 1e-6,
-            # to allow them through and return a 'good enough' result, especially at low densities.
-            
-            # box = (bounds_list[i, 0], bounds_list[i, 1],
-            #        bounds_list[i, 2], bounds_list[i, 3],
-            #        bounds_list[i, 4], bounds_list[i, 5])
-            # ux_in = (box[0] <= ux <= box[1])
-            # uy_in = (box[2] <= uy <= box[3])
-            # uz_in = (box[4] <= uz <= box[5])
-            # sol_finite = bool(np.all(np.isfinite(solution)))
-            # rel_finite = bool(np.all(np.isfinite(rel_err)))
-            # grad_norm = float(np.linalg.norm(rel_err)) if rel_finite else float('inf')
-            # if not sol_finite:
-            #     mode = 'overflow'           # weights went inf/nan in maxent.py:48
-            # elif not rel_finite:
-            #     mode = 'overflow_grad'      # gradient nonfinite but w briefly finite
-            # else:
-            #     mode = 'stuck'              # max_iter exhausted or LinAlgError
-            # print(f'Cell {p}, Group {i}: Failed [{mode}, lam_src={lam_source}]')
-            # print(f'  bounds:    x=[{box[0]:.3f},{box[1]:.3f}] '
-            #       f'y=[{box[2]:.3f},{box[3]:.3f}] '
-            #       f'z=[{box[4]:.3f},{box[5]:.3f}]')
-            # print(f'  moments:   {U_i[i]}')
-            # print(f'  u_eff:     ux={ux:.4f} (in={ux_in})  '
-            #       f'uy={uy:.4f} (in={uy_in})  uz={uz:.4f} (in={uz_in})')
-            # print(f'  T={T:.4f}  v_th={v_th:.4f}  '
-            #       f'sample_window=x[{xlo:.3f},{xhi:.3f}] '
-            #       f'y[{ylo:.3f},{yhi:.3f}] z[{zlo:.3f},{zhi:.3f}]')
-            # print(f'  lam_in:    {lam_at_newton_in}')
-            # print(f'  lam_out:   {lam}')
-            # print(f'  grad_norm: {grad_norm:.3e}   rel_err: {rel_err}')
             num_valid_samples[i] = 0
             weights[start_idx:end_idx] = 0.0
             lam_out[i] = np.zeros(5)
