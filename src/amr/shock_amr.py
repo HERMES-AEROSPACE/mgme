@@ -12,6 +12,8 @@ leaf.mu = U[:, g, :].sum(axis=0) at the top of every step.
 """
 import numpy as np
 
+from ..physics.grid import clipped_sample_window, sample_nodes
+
 
 def bounds_list_from_leaves(leaves):
     """Pack the tree's leaf bounds into the (n_leaves, 6) layout that
@@ -60,16 +62,21 @@ def _compute_child_bounds(leaf):
 
 def partition_leaf_moments_per_cell(U_g, lam_g, leaf_bounds,
                                     child_bounds_list,
-                                    n_fine=31, n_sigma=3.0,
-                                    rho_floor=None):
+                                    n_fine, n_sigma, rho_floor=None):
     """Split one cell's moments for one parent leaf into k child moments.
 
     Reconstructs w = exp(lam · phi) on the *same clipped fine grid* that
     generate_regular_samples used during the most recent joblib step, then
-    masks by each child's bounds and accumulates moments. Mass is
-    approximately conserved (w is the Newton-converged form of the lam fit;
-    any partition error is ≤ a single-cell-wall sample's contribution and
-    gets cleaned up by the next step's refit).
+    masks by each child's bounds and accumulates moments.
+
+    Mass is conserved EXACTLY (to machine precision) as long as that grid
+    really is the same one — n_fine, n_sigma and the midpoint nodes must all
+    match what generate_regular_samples used, because lam_g[0] is normalized
+    to the node sum over that grid and carries no meaning off it. Hence no
+    defaults here: the caller must thread the live
+    SIMULATION_PARAMS values through. (This function once defaulted to
+    n_sigma=3.0 + linspace nodes while the fit had moved to 4.0 + midpoints;
+    the resulting grid mismatch handed children ~2.1x the parent's mass.)
 
     Returns array shape (k_children, 5). All-zero rows for children whose
     intersection with the clipped grid is empty, or whenever the parent
@@ -85,28 +92,14 @@ def partition_leaf_moments_per_cell(U_g, lam_g, leaf_bounds,
     if U_g[0] < rho_floor or np.all(lam_g == 0):
         return out
 
-    ux = U_g[1] / U_g[0]
-    uy = U_g[2] / U_g[0]
-    uz = U_g[3] / U_g[0]
-    T  = max(2.0 * (U_g[4] / U_g[0] - ux**2 - uy**2 - uz**2) / 3.0, 1e-10)
-    v_th = np.sqrt(T)
-
     xb, yb, zb = leaf_bounds
-    xlo = max(ux - n_sigma * v_th, xb[0])
-    xhi = min(ux + n_sigma * v_th, xb[1])
-    ylo = max(uy - n_sigma * v_th, yb[0])
-    yhi = min(uy + n_sigma * v_th, yb[1])
-    zlo = max(uz - n_sigma * v_th, zb[0])
-    zhi = min(uz + n_sigma * v_th, zb[1])
-
-    if xhi <= xlo or yhi <= ylo or zhi <= zlo:
+    box = (xb[0], xb[1], yb[0], yb[1], zb[0], zb[1])
+    window = clipped_sample_window(U_g, box, n_sigma)
+    if window is None:
         return out
+    xhi, yhi, zhi = window[1], window[3], window[5]
 
-    gx = np.linspace(xlo, xhi, n_fine)
-    gy = np.linspace(ylo, yhi, n_fine)
-    gz = np.linspace(zlo, zhi, n_fine)
-    GX, GY, GZ = np.meshgrid(gx, gy, gz, indexing='ij')
-    x_s = GX.ravel(); y_s = GY.ravel(); z_s = GZ.ravel()
+    x_s, y_s, z_s = sample_nodes(window, n_fine)
 
     w = np.exp(lam_g[0]
                + lam_g[1] * x_s + lam_g[2] * y_s + lam_g[3] * z_s
@@ -137,12 +130,22 @@ def partition_leaf_moments_per_cell(U_g, lam_g, leaf_bounds,
     return out
 
 
-def apply_splits(root, U, lam_cache, AMR_cfg, t):
+def apply_splits(root, U, lam_cache, AMR_cfg, t, n_fine=None, n_sigma=None):
     """Decide and apply per-leaf splits. Returns (U_new, lam_cache_new),
     possibly with an expanded second axis. Per-cell U columns for split
     leaves are partitioned via the converged lam from lam_cache; new
     children warm-start their lam from the parent's row (Newton on the
-    next step refines)."""
+    next step refines).
+
+    n_fine/n_sigma MUST match the values the caller passed to
+    generate_regular_samples when it produced lam_cache — the partition
+    reconstructs w from lam on that same grid. Default to SIMULATION_PARAMS
+    (what the driver uses) so tests and scripts stay consistent by default."""
+    if n_fine is None or n_sigma is None:
+        from ..config_1d import SIMULATION_PARAMS
+        n_fine = SIMULATION_PARAMS['n_fine'] if n_fine is None else n_fine
+        n_sigma = SIMULATION_PARAMS['n_sigma'] if n_sigma is None else n_sigma
+
     leaves = root.get_leaves()
     numXj  = U.shape[0]
 
@@ -177,7 +180,8 @@ def apply_splits(root, U, lam_cache, AMR_cfg, t):
         child_lam = np.zeros((numXj, n_children, 5))
         for c in range(numXj):
             child_U[c] = partition_leaf_moments_per_cell(
-                U[c, g, :], lam_cache[c, g, :], leaf_bounds, child_bounds)
+                U[c, g, :], lam_cache[c, g, :], leaf_bounds, child_bounds,
+                n_fine=n_fine, n_sigma=n_sigma)
             for k in range(n_children):
                 child_lam[c, k, :] = lam_cache[c, g, :]
 

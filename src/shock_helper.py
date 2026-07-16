@@ -11,7 +11,8 @@ from scipy.stats import norm, qmc
 import time
 
 from .physics.moments import moments, moment_eq, calc_moment
-from .physics.grid import calculate_velocity_grid
+from .physics.grid import (calculate_velocity_grid, clipped_sample_window,
+                           sample_nodes)
 from .physics.maxent import solve_group_newton, solve_group_newton_analytic
 from .physics.collide import collide
 from .config_1d import THRESHOLDS
@@ -451,12 +452,6 @@ def solve_group_cvxpy(x_sample, y_sample, z_sample, U_i, flux_limit=10.0):
     except Exception as e:
         return False, None, np.zeros(5)
 
-def _midpoints(lo, hi, n):
-    """n cell-centre nodes spanning [lo, hi] (equal-weight quadrature nodes)."""
-    h = (hi - lo) / n
-    return lo + h * (np.arange(n) + 0.5)
-
-
 def generate_regular_samples(p, U_i, num_groups, bounds_list, lam_cache_i, n_sigma=4.0, n_fine=31,
                              analytic_fit=False):
     num_valid_samples = np.zeros(num_groups, dtype=np.int64)
@@ -514,16 +509,16 @@ def generate_regular_samples(p, U_i, num_groups, bounds_list, lam_cache_i, n_sig
 
         success = False
 
-        T   = max(2 * (U_i[i, 4] / n_i - ux**2 - uy**2 - uz**2) / 3.0, 1e-10)
-        v_th = np.sqrt(T)
+        # Shared window definition (physics/grid). partition_leaf_moments_per_cell
+        # builds the identical window from the same helper — lam[0] below is
+        # normalized to the node sum over THIS grid, so the two must not diverge.
+        window = clipped_sample_window(U_i[i], bounds_list[i], n_sigma)
+        if window is None:
+            num_valid_samples[i] = 0
+            weights[start_idx:end_idx] = 0.0
+            continue
+        xlo, xhi, ylo, yhi, zlo, zhi = window
 
-        xlo = np.max([ux - n_sigma * v_th, bounds_list[i, 0]]) + (1e-10 if i > 0 else 0)
-        xhi = np.min([ux + n_sigma * v_th, bounds_list[i, 1]]) - (1e-10 if i < num_groups-1 else 0)
-        ylo = np.max([uy - n_sigma * v_th, bounds_list[i, 2]])
-        yhi = np.min([uy + n_sigma * v_th, bounds_list[i, 3]])
-        zlo = np.max([uz - n_sigma * v_th, bounds_list[i, 4]])
-        zhi = np.min([uz + n_sigma * v_th, bounds_list[i, 5]])
-        
         if np.all(lam_cache_i[i] == 0):
             # ──────────── CVXPY ──────────────
             gx = np.linspace(xlo, xhi, n_x)
@@ -547,25 +542,14 @@ def generate_regular_samples(p, U_i, num_groups, bounds_list, lam_cache_i, n_sig
         lam_at_newton_in = lam.copy()
 
         # ──────────── Newton (project onto grid) ──────────────
-        # Midpoint (cell-centre) nodes, NOT linspace endpoints. The weights are
-        # a plain equal-weight sum, so endpoint nodes make it a rectangle rule.
-        # Along a split axis the truncated Maxwellian does not vanish at the
-        # slab edges, so that rule carries an O(1/n_fine) endpoint error in the
-        # second moment -- collide() then relaxes to isotropy in the *sampled*
-        # sense and leaves the transported state with a spurious tau_xx (~1.5%
-        # at 7 groups), which shifts the downstream state off Rankine-Hugoniot.
-        # Midpoint nodes remove it at identical cost. Pairs with n_sigma>=4:
+        # Midpoint nodes (see physics.grid.midpoints for why not linspace):
+        # endpoint nodes leave a spurious tau_xx (~1.5% at 7 groups) that shifts
+        # the downstream state off Rankine-Hugoniot. Pairs with n_sigma>=4:
         # n_sigma=3 clips the perpendicular tails and biases var_x the other
         # way (~+0.35%); the two errors partially cancelled, so both must be
         # fixed together.
-        gx_fine = _midpoints(xlo, xhi, n_fine)
-        gy_fine = _midpoints(ylo, yhi, n_fine)
-        gz_fine = _midpoints(zlo, zhi, n_fine)
-        GX, GY, GZ = np.meshgrid(gx_fine, gy_fine, gz_fine, indexing='ij')
-        x_slice = GX.ravel()
-        y_slice = GY.ravel()
-        z_slice = GZ.ravel()
-        
+        x_slice, y_slice, z_slice = sample_nodes(window, n_fine)
+
         # Warm-start projection onto the fine 31^3 grid. A stale lam[4]
         # routinely overshoots exp's argument limit (>709), produces inf
         # w_init, makes lam[0] = -inf, and solve_group_newton then bails

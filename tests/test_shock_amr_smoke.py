@@ -5,12 +5,13 @@ that U and lam_cache are resized correctly and mass is approximately
 conserved across the partition.
 """
 import numpy as np
+import pytest
 import sys
 import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.config_1d import (VELOCITY_SPACE, PHYS_SPACE, FREESTREAM_PARAMS,
-                            CONSTANTS, AMR, MASTER_GRID)
+                            CONSTANTS, AMR, MASTER_GRID, SIMULATION_PARAMS)
 from src.amr import VelocityGroup, fit_maxent_weights
 from src.amr.shock_amr import (bounds_list_from_leaves, apply_splits,
                                 apply_coarsens, partition_leaf_moments_per_cell,
@@ -108,26 +109,51 @@ def test_amr_no_op_with_max_depth_zero():
     print('  max_depth=0 correctly blocks split')
 
 
-def _populate_lam_cache_from_regenerate(U, bounds_list):
+def _populate_lam_cache_from_regenerate(U, bounds_list, analytic_fit=None):
     """Run one round of generate_regular_samples per cell to fill lam_cache.
     This mirrors what happens inside the joblib step in the real driver
     and gives partition_leaf_moments_per_cell a properly-normalized lam
-    fit on the same clipped fine grid the partition uses."""
+    fit on the same clipped fine grid the partition uses.
+
+    Grid params come from SIMULATION_PARAMS — the same source apply_splits
+    defaults to — so the fit grid and the partition grid cannot drift apart
+    here the way they did in the code under test."""
     from src.shock_helper import generate_regular_samples
+    from src.config_1d import SIMULATION_PARAMS
+    if analytic_fit is None:
+        analytic_fit = SIMULATION_PARAMS['analytic_fit']
     numXj, num_groups, _ = U.shape
     lam_cache = np.zeros((numXj, num_groups, 5))
     for i in range(numXj):
         _, _, lam_out, _, _, _, _ = generate_regular_samples(
-            i, U[i], num_groups, bounds_list, lam_cache[i])
+            i, U[i], num_groups, bounds_list, lam_cache[i],
+            n_sigma=SIMULATION_PARAMS['n_sigma'],
+            n_fine=SIMULATION_PARAMS['n_fine'],
+            analytic_fit=analytic_fit)
         lam_cache[i] = lam_out
     return lam_cache
 
 
-def test_forced_binary_split_resizes_arrays():
+@pytest.mark.parametrize('analytic_fit', [False, True])
+def test_forced_binary_split_resizes_arrays(analytic_fit):
     """With max_depth raised, forcing a split should produce 2 leaves and
-    a (numXj, 2, 5) U array. Mass conservation across the partition is
-    approximate (~few %, see plan §B); we just verify shape correctness
-    and that the partitioned mass is in the right ballpark."""
+    a (numXj, 2, 5) U array.
+
+    Run for both fit paths. analytic_fit=True (the driver's setting) fits the
+    dual to the continuous erf moments over the group box, then renormalizes
+    lam[0] back to the sample-sum convention on the fine grid — so the
+    partition's grid-consistency requirement is identical either way, and both
+    must conserve mass exactly.
+
+    Mass conservation across the partition is EXACT, not approximate: the
+    children's sample nodes are exactly the parent's, partitioned by the
+    child bounds, so their weights re-sum to the parent's mass to machine
+    precision. (This assertion previously read `< 0.10` on the belief that
+    the partition was inherently lossy at the few-percent level. It wasn't —
+    that error was partition_leaf_moments_per_cell reconstructing w on a
+    different grid than the fit calibrated lam[0] against, and the loose
+    bound let a 9.4% mismatch pass unnoticed until an n_sigma change pushed
+    it to 110%. Keep this tight; it is the regression test for that.)"""
     root, U, numXj = setup_root_and_ic()
     leaves = root.get_leaves()
     leaf = leaves[0]
@@ -140,8 +166,9 @@ def test_forced_binary_split_resizes_arrays():
     # Populate lam_cache the same way the joblib step would — a real
     # Newton fit on the per-cell clipped fine grid.
     bl = bounds_list_from_leaves(leaves)
-    lam_cache = _populate_lam_cache_from_regenerate(U, bl)
-    print(f'  lam_cache populated, shape={lam_cache.shape}')
+    lam_cache = _populate_lam_cache_from_regenerate(U, bl, analytic_fit)
+    print(f'  lam_cache populated (analytic_fit={analytic_fit}), '
+          f'shape={lam_cache.shape}')
 
     leaf.kl_accum = 10.0
     leaf.rate_ema = 1.0
@@ -165,8 +192,9 @@ def test_forced_binary_split_resizes_arrays():
     nz = parent_rho > 1e-3
     rel_err = np.max(np.abs(child_rho_sum[nz] - parent_rho[nz]) / parent_rho[nz])
     print(f'  max relative mass error per cell after split: {rel_err:.3e}')
-    # Plan §B: mass conservation is approximate, ≤ ~5%.
-    assert rel_err < 0.10, f'Mass conservation violated badly: {rel_err}'
+    # Exact to machine precision when the fit grid and the partition grid agree.
+    # A regression that desyncs them shows up here as percent-level error.
+    assert rel_err < 1e-12, f'Split partition lost mass: {rel_err:.3e}'
 
 
 def test_partition_helper_directly():
@@ -184,7 +212,9 @@ def test_partition_helper_directly():
         ([-15.0, 1.0], [-15.0, 15.0], [-15.0, 15.0]),
         ([1.0, 17.0], [-15.0, 15.0], [-15.0, 15.0]),
     ]
-    children_U = partition_leaf_moments_per_cell(U_g, lam_g, leaf_bounds, child_bounds)
+    children_U = partition_leaf_moments_per_cell(
+        U_g, lam_g, leaf_bounds, child_bounds,
+        n_fine=SIMULATION_PARAMS['n_fine'], n_sigma=SIMULATION_PARAMS['n_sigma'])
     print(f'  partition output (rho per child): {children_U[:, 0]}')
     print(f'  partition output (px per child):  {children_U[:, 1]}')
     # u_truncated for u=0 is 0, so the clipped grid is centered on 0.

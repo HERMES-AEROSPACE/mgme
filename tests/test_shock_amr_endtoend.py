@@ -165,7 +165,8 @@ def test_end_to_end():
             F1[i] = flux
             lam_cache[i] = lam_out
 
-        k1_f = KT_central2(U, F1, numXj, num_groups, dt, dx, bounds_list, 1.0)
+        k1_f = KT_central2(U, F1, numXj, num_groups, dt, dx, bounds_list, 1.0,
+                           True, 1.0)
         U += (k1_f + k1_c) * dt
         k1_c_prev = k1_c
 
