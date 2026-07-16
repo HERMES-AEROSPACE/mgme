@@ -78,21 +78,40 @@ SIMULATION_PARAMS = {
 }
 
 # Auto-stop criterion. Runs CANNOT be restarted, so rather than guessing a fixed
-# t_end the driver halts when the downstream temperature plateau stops evolving.
-# Metric: peak-to-peak spread of T_down (median of the deep post-shock cells)
-# over the last `window` recorded samples, divided by T_down, falls below
-# `rel_tol`. Temperature is the SLOWEST-converging field here (energy relaxation
-# lags mass transport -- density settles well before T), so a flat T_down implies
-# the profile shape has settled. Peak-to-peak (not variance) catches both the
-# slow monotonic drift and the residual fluctuation. Validated on Ma3: p2p/T is
-# ~7e-3 during the drift phase and ~6e-4 once flat, so rel_tol=1e-3 fires right
-# at the converged point. n_iters (from t_end) stays a hard upper bound; set
-# t_end generously and let this stop the run early. Disable with 'enable': False.
+# t_end the driver halts when the solution stops evolving. Two metrics, both of
+# which must pass ('both' = the default and the conservative choice):
+#
+#  T_down  -- peak-to-peak spread of the downstream T plateau (median of the deep
+#             post-shock cells) over `window` trailing samples, / T_down, below
+#             `rel_tol`. Energy relaxation lags mass transport, so a flat T_down
+#             says the STATE has settled. Validated on Ma3 (~7e-3 drifting,
+#             ~6e-4 flat).
+#
+#  thickness -- the quantity the sweep actually reports, so converge on it
+#             directly rather than trusting T_down as a proxy. Per-snapshot
+#             max|d(n_scaled)/dx|. It is NOISY (measured Ma2 7g: 1.34% sd per
+#             snapshot, lag-1 autocorr 0.24), so a peak-to-peak test would fire
+#             on noise. Instead: split the trailing `th_window` samples in half
+#             and compare the two half-MEANS -- averaging kills the fast noise,
+#             while any residual trend shows up as a difference between halves.
+#             Fires when |mean(2nd half) - mean(1st half)| / mean < th_rel_tol.
+#
+# MEASURED 2026-07-16 (Ma2 7g, 9000-step probe, CONVERGENCE off): the physical
+# transient ends at step ~2000; thereafter thickness has NO trend, only ~1.34%
+# per-snapshot fluctuation. So min_steps=2000 already excludes the transient and
+# the old T_down-only stop at ~2800 was NOT badly wrong -- its 20-snapshot
+# reporting window merely reached ~200 steps back into the ramp. The thickness
+# gate makes that explicit instead of implicit, and generalizes across Mach
+# (the transient length is Mach-dependent; min_steps alone is not).
+# See [[project_thickness_convergence_noise]] for the noise floor.
 CONVERGENCE = {
-    'enable':    True,
-    'rel_tol':   1e-3,   # peak-to-peak(T_down) / T_down over the window
-    'window':    10,     # trailing recorded samples (x the 50-step save cadence)
-    'min_steps': 2000,   # never declare convergence before this step (IC transient)
+    'enable':      True,
+    'metric':      'both',  # 'T_down' | 'thickness' | 'both'
+    'rel_tol':     1e-3,    # peak-to-peak(T_down) / T_down over `window`
+    'window':      10,      # trailing recorded samples (x the 50-step save cadence)
+    'th_rel_tol':  0.01,    # |half-mean difference| / mean of thickness
+    'th_window':   40,      # trailing samples for the split-half test (=2000 steps)
+    'min_steps':   2000,    # never declare convergence before this step (IC transient)
 }
 
 CONSTANTS = {

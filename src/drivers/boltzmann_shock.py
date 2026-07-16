@@ -353,6 +353,7 @@ def run_simulation():
     # CONVERGENCE in config_1d). Runs can't be restarted, so we halt when T_down
     # stops evolving rather than at a fixed t_end.
     Tdown_hist = []
+    th_hist = []        # per-snapshot shock thickness, for the thickness gate
 
     for t in range(1, n_iters):
         # 1. Boundary conditions (use current U shape).
@@ -577,7 +578,7 @@ def run_simulation():
             with open(f5, 'wb') as file:
                 np.save(file, bounds_list)
 
-            # ---- Convergence auto-stop on the downstream T plateau ----
+            # ---- Convergence auto-stop: T_down plateau and/or shock thickness ----
             if CONVERGENCE.get('enable', False):
                 cc = U.sum(axis=1)
                 nn = cc[:, 0]
@@ -585,16 +586,52 @@ def run_simulation():
                 TT = 2.0 / 3.0 * (cc[:, 4] / nn - ux**2)   # scalar T per cell
                 T_down = float(np.median(TT[-25:-5]))       # deep post-shock, skip BC
                 Tdown_hist.append(T_down)
-                w = CONVERGENCE['window']
-                if t >= CONVERGENCE['min_steps'] and len(Tdown_hist) >= w:
-                    recent = Tdown_hist[-w:]
-                    rel = (max(recent) - min(recent)) / abs(T_down)
-                    print(f'  [conv] T_down={T_down:.4f}  p2p/T(last {w})={rel:.2e}'
-                          f'  tol={CONVERGENCE["rel_tol"]:.0e}', flush=True)
-                    if rel < CONVERGENCE['rel_tol']:
-                        print(f'*** CONVERGED at step {t} (t={t*dt:.2f}): T_down '
-                              f'plateau flat to p2p/T={rel:.2e} over {w*50} steps '
-                              f'***', flush=True)
+
+                # Per-snapshot shock thickness, same definition the sweep
+                # reports: max|d(n_scaled)/dx| with n_scaled normalized on the
+                # domain end cells. NOT averaged over snapshots here -- this is
+                # the raw, noisy per-step value; the split-half test below does
+                # the averaging.
+                n_scaled = (nn - nn[0]) / (nn[-1] - nn[0])
+                thickness = float(np.max(np.abs(np.gradient(n_scaled, xj_vec))))
+                th_hist.append(thickness)
+
+                metric = CONVERGENCE.get('metric', 'both')
+                use_T = metric in ('T_down', 'both')
+                use_th = metric in ('thickness', 'both')
+
+                if t >= CONVERGENCE['min_steps']:
+                    ok_T, ok_th = not use_T, not use_th
+                    msg = []
+
+                    if use_T:
+                        w = CONVERGENCE['window']
+                        if len(Tdown_hist) >= w:
+                            recent = Tdown_hist[-w:]
+                            rel = (max(recent) - min(recent)) / abs(T_down)
+                            ok_T = rel < CONVERGENCE['rel_tol']
+                            msg.append(f'T_down={T_down:.4f} p2p/T={rel:.2e}'
+                                       f'{"*" if ok_T else " "}')
+
+                    if use_th:
+                        wth = CONVERGENCE['th_window']
+                        if len(th_hist) >= wth:
+                            recent = np.asarray(th_hist[-wth:])
+                            h = wth // 2
+                            m1 = recent[:h].mean()
+                            m2 = recent[h:].mean()
+                            mall = recent.mean()
+                            rel_th = abs(m2 - m1) / abs(mall)
+                            ok_th = rel_th < CONVERGENCE['th_rel_tol']
+                            msg.append(f'thick={mall:.4f} dhalf/mean={rel_th:.2e}'
+                                       f'{"*" if ok_th else " "}')
+
+                    if msg:
+                        print(f'  [conv] {"  ".join(msg)}', flush=True)
+
+                    if ok_T and ok_th:
+                        print(f'*** CONVERGED at step {t} (t={t*dt:.2f}): '
+                              f'metric={metric} ***', flush=True)
                         break
 
 if __name__ == '__main__':
