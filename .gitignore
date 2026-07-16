@@ -39,6 +39,24 @@ plots/
 *.pdf
 *.gif
 
+# Run logs, results tables, profiling output
+*.log
+*.csv
+*.csv.bak
+*.bak
+*.prof
+ma2_DONE
+newton_benchmark_results/
+
+# Docs & notes (LaTeX sources/build products, markdown notes) kept locally only
+docs/
+*.md
+
+# Loose analysis / plotting scripts at the repo root (scratch tooling).
+# Anchored to root so the src/ package and tests/ are unaffected; keep setup.py.
+/*.py
+!/setup.py
+
 # Scratch / notes
 test.txt
 

@@ -178,6 +178,30 @@ def _group_fx(mu, bounds, vx_grid, cell_mass):
 
 
 def main():
+    import argparse
+    global DATADIR, DSMC_PATH, OUT_PATH, VX_GRID, XLIM, MACH
+    ap = argparse.ArgumentParser(description='Per-group f(vx) vs DSMC marginal')
+    ap.add_argument('--mach', type=int, default=None,
+                    help='Mach number; sets DSMC vdist path + output name. '
+                         'Overrides the module CONFIGS entry.')
+    ap.add_argument('--datadir', default=None,
+                    help='MGME snapshot dir (U/bounds npy). e.g. '
+                         'simulation_data_12g/Ma3')
+    ap.add_argument('--dsmc', default=None,
+                    help='DSMC vdist_all.dat (default: Panesi Ma<M> dump).')
+    ap.add_argument('--out', default=None, help='output pdf path.')
+    a = ap.parse_args()
+    if a.mach is not None:
+        MACH = a.mach
+        DSMC_PATH = a.dsmc or f'../Panesi/dsmc_sweep/Ma{a.mach}/vdist_all.dat'
+        OUT_PATH = a.out or f'plots/group_dist_ma{a.mach}.pdf'
+    if a.datadir is not None:
+        DATADIR = a.datadir
+    if a.dsmc is not None:
+        DSMC_PATH = a.dsmc
+    if a.out is not None:
+        OUT_PATH = a.out
+
     step = STEP if STEP is not None else _latest_matching_step()
     plt.rcParams.update({'font.family': 'serif', 'mathtext.fontset': 'cm'})
     U = np.load(f'{DATADIR}/U{step}.npy')
@@ -185,6 +209,14 @@ def main():
     num_xj, num_groups, _ = U.shape
     assert bounds.shape == (num_groups, 6), \
         f'bounds {bounds.shape} doesn\'t match group count {num_groups}'
+
+    # Auto-size the vx window/eval grid from the group bounds (full support with
+    # a small margin) unless a CONFIGS entry already fixed one for this Mach.
+    if a.mach is not None and a.mach not in CONFIGS:
+        vlo = float(bounds[:, 0].min()); vhi = float(bounds[:, 1].max())
+        pad = 0.03 * (vhi - vlo)
+        VX_GRID = np.linspace(vlo - pad, vhi + pad, 801)
+        XLIM = (vlo, vhi)
 
     x = np.linspace(*PHYS_SPACE['xj_range'], num_xj)
     n = np.sum(U[:, :, 0], axis=1)

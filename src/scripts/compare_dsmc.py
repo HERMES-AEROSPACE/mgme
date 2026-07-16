@@ -229,6 +229,75 @@ def load_dsmc_velocity(dsmc_dir=None):
     return x_c, v
 
 
+# ------------------------------------------- x-direction temperature (Tx)
+def load_mgme_Tx(n_avg=N_AVG, step=None):
+    """Return (x_centered, Tx_norm) — MGME x-direction translational temperature,
+    own-asymptote normalized to [0,1] (same trimmed-bulk convention as load_mgme;
+    the shock interior overshoots above 1).
+
+    Reads the driver's Tx{}.npy diagnostic (boltzmann_shock.step, line ~307):
+    Tx_file = <vx^2>_samples - ux^2 = <cx^2>, the sampled x-variance in c_ref
+    velocity units. Because c_ref=sqrt(2 R T_ref), the per-axis variance is T/2,
+    so Tx_file is HALF the physical directional temperature (Tx_phys = 2*<cx^2>,
+    equals T at equilibrium). Own-asymptote normalization cancels the factor 2,
+    so Tx_file normalizes to exactly the physical directional-temperature shape,
+    matching DSMC's (full-variance) Tx*.
+
+    NB: do NOT use T + tau_xx/n here — that mixes the full-scale T with the
+    half-scale sampled stress and yields (T + Tx_phys)/2, which under-shows the
+    overshoot by ~2x. See project_dsmc_tx_comparison."""
+    steps = [step] if step is not None else last_n_steps(n_avg)
+    U  = np.mean([np.load(os.path.join(DATADIR, f'U{s}.npy'))  for s in steps], axis=0)
+    Tx = np.mean([np.load(os.path.join(DATADIR, f'Tx{s}.npy')) for s in steps], axis=0)
+    n = U.sum(axis=1)[:, 0]
+
+    x = np.linspace(*PHYS_SPACE['xj_range'], PHYS_SPACE['num_xj']) * (lam_ref / lam_alsmeyer)
+    TRIM_BC, BULK_WIN = 5, 30
+    Tx_up = Tx[:5].mean()
+    Tx_dn = float(np.median(Tx[-(TRIM_BC + BULK_WIN):-TRIM_BC]))
+    Tx_norm = (Tx - Tx_up) / (Tx_dn - Tx_up)
+    n_up = n[:5].mean()
+    n_dn = float(np.median(n[-(TRIM_BC + BULK_WIN):-TRIM_BC]))
+    x_c = _center_on_half(x, (n - n_up) / (n_dn - n_up))
+    print(f'MGME Tx: <cx^2> up={Tx_up:.3f} dn={Tx_dn:.3f} (=T/2, c_ref units); '
+          f'peak Tx*={Tx_norm.max():.3f}')
+    return x_c, Tx_norm
+
+
+def load_dsmc_Tx(dsmc_dir=None):
+    """Return (x_centered, Tx_norm) — DSMC x-direction translational temperature,
+    normalized 0->1 by the SAME analytic-RH endpoints as dsmc.dat's T_t (so it
+    is directly comparable to load_dsmc's T curve; the interior overshoots >1).
+
+    Reconstructed from existing files (NO rshocko re-run):
+      Tx = T_t + (RMASS/BLTZ)(2Sx-Sy-Sz)/3, and heat.dsmc col 19 stores
+      txxn = n*(2Sx-Sy-Sz)/(3*dens1*U1^2). Eliminating the raw variances,
+        Tx* = T_t* + txxn * [Ma1^2 * gamma / (T2/T1 - 1)] / rho_ratio,
+      with rho_ratio = n/n1 = 1 + rho*(n2/n1 - 1), and T_t*, rho* the analytic-RH
+      normalized columns of dsmc.dat. Both shock endpoints are equilibrium
+      (txxn->0) so Tx* -> T_t* there. U1^2*RMASS/BLTZ = Ma1^2*gamma*T1 folds the
+      absolute units away, leaving only known RH ratios."""
+    dsmc_dir = dsmc_dir or DSMC_DIR
+    # dsmc.dat: x, rho*, T_t*, T_r*, V*  (all analytic-RH normalized)
+    d = np.loadtxt(os.path.join(dsmc_dir, 'dsmc.dat'), skiprows=2)
+    xd, rho_s, Tt_s = d[:, 0], d[:, 1], d[:, 2]
+    od = np.argsort(xd); xd, rho_s, Tt_s = xd[od], rho_s[od], Tt_s[od]
+    # heat.dsmc: col 0 = x (same xzero/fp centering), col 18 = txxn
+    H = np.loadtxt(os.path.join(dsmc_dir, 'heat.dsmc'))
+    xh, txxn = H[:, 0], H[:, 18]
+    oh = np.argsort(xh); xh, txxn = xh[oh], txxn[oh]
+    # rho*/T_t* live on dsmc.dat's grid; interpolate onto heat.dsmc's x (txxn's).
+    rho_s_h = np.interp(xh, xd, rho_s)
+    Tt_s_h = np.interp(xh, xd, Tt_s)
+    rho_ratio = 1.0 + rho_s_h * (n2_over_n1 - 1.0)
+    K = Ma1**2 * gamma / (T2_over_T1 - 1.0)
+    Tx_norm = Tt_s_h + txxn * K / rho_ratio
+    x_alsm = xh * (dsmc_lambda(dsmc_dir) / lam_alsmeyer)
+    x_c = _center_on_half(x_alsm, rho_s_h)
+    print(f'DSMC Tx: K={K:.3f}, peak Tx*={Tx_norm.max():.3f}')
+    return x_c, Tx_norm
+
+
 # ------------------------------------------------ heat flux + stress (fluxes)
 def load_mgme_fluxes(n_avg=N_AVG):
     """MGME axial heat flux qx/q0 (q0=1/2 rho1 u1^3) and normal viscous stress
