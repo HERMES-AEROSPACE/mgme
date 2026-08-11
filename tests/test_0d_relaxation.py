@@ -104,33 +104,220 @@ def test_retired_absolute_threshold_key_raises():
         amr_info_loss_threshold({'entropy_coarsen_threshold': 0.005})
 
 
+def test_coarsen_floor_reproduces_its_calibration():
+    """The bias + noise model must return the numbers it was fit to.
+
+    Both terms were measured, not chosen (AMR_CRITERION_DESIGN.md): bias on an
+    exactly-mergeable family where KL_true = 0 identically, noise on quiet
+    equilibrium trees at three (group count, n_coll) settings. This pins the
+    model to those measurements so a later edit to the coefficients has to
+    argue with the data.
+
+    Bands are per-point: the h^4 bias form is exact at n=8 by construction and
+    drifts ~20% at the ends, and the noise constant itself was two independent
+    estimates 6% apart.
+    """
+    from src.amr import coarsen_error_floor
+
+    # Bias alone: enormous n_coll makes the noise term vanish.
+    for nodes, measured in ((4, 9.24e-3), (8, 4.98e-4), (15, 3.33e-5),
+                            (30, 1.95e-6), (60, 1.22e-7)):
+        got = coarsen_error_floor(1.0, 8, nodes, 1e15, margin=1.0)
+        assert got == pytest.approx(measured, rel=0.30), (
+            f'bias at {nodes} nodes/axis: {got:.2e} vs measured {measured:.2e}')
+
+    # Noise: measured totals, so the bias term at that resolution is included.
+    # 64 groups is depth 2 (1.5-wide leaves, spacing 0.1 -> 15 nodes/axis);
+    # 4096 is depth 4 at spacing 0.05 -> 8 nodes/axis.
+    for merged_n, nodes, n_coll, measured in (
+            (8 * 1.6e-2, 15, 2e5, 7.4e-5),
+            (8 * 2.4e-4, 8, 2e5, 4.95e-3),
+            (8 * 2.4e-4, 8, 8e5, 1.91e-3)):
+        got = coarsen_error_floor(merged_n, 8, nodes, n_coll, margin=1.0)
+        assert got == pytest.approx(measured, rel=0.55), (
+            f'floor at mass {merged_n:.1e}, n_coll {n_coll:g}: {got:.2e} vs '
+            f'measured {measured:.2e}')
+
+
+def test_coarsen_floor_scaling_laws():
+    """The shape of the model, independent of its constants.
+
+    A criterion that did not scale this way is what stalled the tree: a
+    constant threshold vetoes hardest exactly where the noise is largest.
+    """
+    from src.amr import coarsen_error_floor
+
+    base = coarsen_error_floor(1e-3, 8, 8, 2e5)
+    # Noise ~ 1/(mass * n_coll): both halve the floor's noise part when doubled.
+    assert (coarsen_error_floor(2e-3, 8, 8, 2e5)
+            < base), 'floor must fall with mass'
+    assert (coarsen_error_floor(1e-3, 8, 8, 4e5)
+            < base), 'floor must fall with n_coll'
+    # Bias ~ h^4: doubling the nodes per axis cuts it 16x.
+    b8 = coarsen_error_floor(1.0, 8, 8, 1e15, margin=1.0)
+    b16 = coarsen_error_floor(1.0, 8, 16, 1e15, margin=1.0)
+    assert b8 / b16 == pytest.approx(16.0, rel=1e-9)
+    # Perfect measurement leaves only the structural budget.
+    assert coarsen_error_floor(1.0, 8, 10**6, 1e18) == pytest.approx(0, abs=1e-12)
+
+
+def test_coarsen_veto_threshold_reduces_to_the_structural_budget():
+    """The per-family threshold is thr_struct plus a floor that can only add.
+
+    Also guards the shock path: a config with no info_loss_coarsen_threshold
+    key must stay at +inf (coarsening effectively off) rather than picking up a
+    finite value from the error model.
+    """
+    from src.config_0d import AMR as AMR0D
+
+    on = {**AMR0D, 'coarsen_noise_aware': True}
+    root = build_tree(IC.bkw, kl_threshold=0.04)
+    assert root.children, 'need a family to threshold'
+
+    thr = root.coarsen_veto_threshold(200000, on)
+    assert thr > AMR0D['info_loss_coarsen_threshold']
+    # Same family, perfect sampling -> the noise term vanishes and only the
+    # resolution bias of these (large, depth-1) leaves is left.
+    assert root.coarsen_veto_threshold(1e15, on) < thr
+
+    cfg = {k: v for k, v in on.items() if k != 'info_loss_coarsen_threshold'}
+    assert root.coarsen_veto_threshold(200000, cfg) == np.inf
+
+
+def test_moment_criterion_scales_with_mass_and_loss():
+    """The 'moment' veto's shape, which is what separates it from the KL one.
+
+    y = c*phi*sqrt(dS/n). The mass factor is the whole point: a family holding
+    a thousandth of the mass cannot move a tree-level moment much however
+    badly its shape is approximated, while a family holding a tenth can do so
+    on a much smaller loss. A criterion without phi in it (any constant nats
+    budget) cannot express that, and the two errors it makes are exactly the
+    stall at the fine end and the collapse at the coarse end.
+    """
+    from src.config_0d import AMR
+
+    root = build_tree(IC.bkw, kl_threshold=0.04)
+    assert root.children
+    n_total = sum(float(c.mu[0]) for c in root.children)
+    cfg = {**AMR, 'coarsen_criterion': 'moment', 'coarsen_m4_tolerance': 1e-4,
+           'coarsen_moment_coeff': 0.23}
+
+    # Whole tree in one family: phi = 1, so even a small loss is vetoed.
+    allow, score, tol = root.coarsen_allowed(1e-6, 200000, n_total, cfg)
+    assert tol == 1e-4
+    assert score == pytest.approx(0.23 * 1.0 * np.sqrt(1e-6))
+    assert not allow, 'a family holding ALL the mass merged at dS/n = 1e-6'
+
+    # Same loss, but the family is a thousandth of the tree: cost is bounded by
+    # its mass, so it may merge. This is the case a constant nats budget gets
+    # wrong, and it is why the fine end used to stall.
+    allow, _, _ = root.coarsen_allowed(1e-6, 200000, n_total * 1000.0, cfg)
+    assert allow
+
+    # sqrt in the loss, linear in the mass fraction.
+    _, s1, _ = root.coarsen_allowed(1e-6, 200000, n_total, cfg)
+    _, s4, _ = root.coarsen_allowed(4e-6, 200000, n_total, cfg)
+    assert s4 / s1 == pytest.approx(2.0)
+    _, s_half, _ = root.coarsen_allowed(1e-6, 200000, 2 * n_total, cfg)
+    assert s_half / s1 == pytest.approx(0.5)
+
+    # An unfittable parent (inf loss) must never merge.
+    allow, _, _ = root.coarsen_allowed(np.inf, 200000, n_total, cfg)
+    assert not allow
+
+
+def test_moment_criterion_holds_a_right_sized_tree():
+    """Must not erode a partition that is already the right size.
+
+    The 176-group BKW tree at production sampling is the case where every
+    criterion tested agrees to leave things alone; if the moment veto starts
+    merging here, its tolerance is loose enough to be eating real structure.
+    Measured on the 4096-group tree, the same setting merges it down to ~1000
+    leaves while <v^4> stays at the coarsening-off level, so this is a
+    boundary check, not a no-op.
+    """
+    from src.config_0d import AMR
+
+    root = build_tree(IC.bkw, kl_threshold=KL_FINE)
+    n0 = len(root.get_leaves())
+    relax(root, 25, n_coll=200000, coarsen=True,
+          amr_cfg={**AMR, 'coarsen_criterion': 'moment',
+                   'coarsen_m4_tolerance': 1e-4})
+    assert len(root.get_leaves()) == n0, (
+        f'moment criterion eroded a right-sized tree {n0} -> '
+        f'{len(root.get_leaves())}')
+
+
 def test_equilibrium_still_coarsens_under_the_kl_criterion():
     """The must-coarsen side. A Maxwellian is exactly representable on any
     partition, so a forced 64-way split holds no information the parent lacks
     and the veto must let it collapse. Guards against over-correcting the
     threshold into a tree that can never merge.
 
-    PINNED TO 'kl'. The shipped 'moment' criterion refuses this case, and
-    deliberately: these 8 families each hold phi=0.125, and once collisions put
-    the measured loss on its noise floor (7.4e-5 at this n_coll) that maps to
-    2.5e-4 of predicted <v^4> error, 25x the tolerance. At t=0, before any
-    collisions, it correctly sees the partition as lossless and allows the
-    merge. Consequence: an already-coarse tree stops coarsening and its size is
-    set by n_coll rather than by the physics.
+    Pinned to 'kl' because the shipped 'moment' criterion deliberately refuses
+    this case — see test_high_mass_families_are_refused_on_unmeasurable_loss.
+
+    Production n_coll deliberately, NOT the module's cheap N_COLL: the veto
+    signal's MC noise floor scales ~1/sqrt(n_coll) (1.6e-4 at n_coll=4e4 vs
+    7.4e-5 at 2e5), so at test-scale n_coll the noise alone exceeds the
+    threshold and nothing would ever coarsen.
     """
     from src.config_0d import AMR
 
     root = build_tree(IC.maxwellian, refine=False, force_levels=2)
     assert len(root.get_leaves()) == 64
-    # Production n_coll deliberately, NOT the module's cheap N_COLL: the veto
-    # signal's MC noise floor scales ~1/sqrt(n_coll) (1.6e-4 at n_coll=4e4 vs
-    # 7.4e-5 at 2e5), so at test-scale n_coll the noise alone exceeds the
-    # threshold and nothing would ever coarsen.
     relax(root, 15, n_coll=200000, coarsen=True,
           amr_cfg={**AMR, 'coarsen_criterion': 'kl'})
     assert len(root.get_leaves()) < 64, (
         'a partitioned Maxwellian never coarsened — the veto threshold is '
         'below the equilibrium noise floor of dS/n (~7e-5 at n_coll=2e5)')
+
+
+def test_high_mass_families_are_refused_on_unmeasurable_loss():
+    """Pins the cost of the 'moment' criterion, which is real and deliberate.
+
+    A high-mass family cannot merge once its measured loss is at the MC noise
+    floor, even when the TRUE loss is zero. The arithmetic, for the 8 symmetric
+    phi=0.125 families of a forced 64-way split of a Maxwellian:
+
+        t=0, no collisions yet:  dS/n = 2.3e-12  ->  y = 4.3e-8   merge
+        after collisions:        dS/n ~ 7.4e-5   ->  y = 2.5e-4   REFUSED
+
+    Nothing is wrong with either number. The criterion uses the raw, noise
+    inflated dS/n on purpose (it is an upper bound on the true loss, so the
+    predicted cost is an upper bound too), and at phi=0.125 that noise maps to
+    25x the tolerance. Subtracting a modelled floor does not rescue it: the
+    floor is only known to ~50%, and at this mass fraction the residual still
+    maps above tolerance.
+
+    The consequence to know about: an already-coarse tree stops coarsening,
+    and the equilibrium tree size is set by n_coll and the tolerance rather
+    than by the physics. Fine trees are unaffected — that is where phi is small
+    and the whole cost is bounded by mass (4096 -> 1807 leaves on BKW).
+    """
+    from src.config_0d import AMR
+
+    root = build_tree(IC.maxwellian, refine=False, force_levels=2)
+    n_total = sum(float(l.mu[0]) for l in root.get_leaves())
+    family = root.children[0]
+
+    # Before any collisions the partition is recognized as lossless.
+    dS0 = family.coarsen_info_loss()
+    assert dS0 < 1e-9, f'a partitioned Maxwellian should lose nothing, got {dS0:.2e}'
+    allow, y0, tol = family.coarsen_allowed(dS0, 200000, n_total)
+    assert allow and y0 < tol
+
+    # At the noise floor the same family is refused, by ~25x.
+    allow, y_noise, tol = family.coarsen_allowed(7.4e-5, 200000, n_total)
+    assert not allow
+    assert y_noise / tol > 10, (
+        f'noise-mapped cost {y_noise:.2e} is only {y_noise/tol:.1f}x the '
+        f'tolerance — if this has narrowed, the documented limitation has '
+        'changed and the config comment needs re-measuring')
+
+    # And end to end: the tree holds at 64 under the shipped criterion.
+    relax(root, 15, n_coll=200000, coarsen=True)
+    assert len(root.get_leaves()) == 64
 
 
 def test_refined_bkw_does_not_erode():
@@ -148,6 +335,64 @@ def test_refined_bkw_does_not_erode():
     assert len(root.get_leaves()) == n0, (
         f'BKW partition eroded {n0} -> {len(root.get_leaves())} while the '
         'distribution is still materially non-Maxwellian')
+
+
+def test_noise_aware_floor_is_off_by_default():
+    """Pins a decision that a one-line config edit would silently reverse.
+
+    The noise-aware floor is implemented, calibrated, and correct about what it
+    measures. It is off because turning it on costs 3-5x on <v^4> against a
+    coarsening-off control at equal time (0.31% -> 1.49% on the 4096-group BKW
+    tree) — the KL budget it enforces is not in units of moment error. NOTE the
+    leaf count is NOT the reason: BKW relaxes to equilibrium, so the correct
+    partition coarsens anyway, and the criterion stays finer than refining the
+    exact solution would ask for. If this default flips, the table in config_0d
+    has to be re-run, not just re-read.
+    """
+    from src.config_0d import AMR
+
+    assert AMR.get('coarsen_noise_aware') is False
+
+    root = build_tree(IC.bkw, kl_threshold=0.04)
+    assert root.children
+    # With it off the threshold is the bare structural budget, whatever the
+    # sampling: no n_coll dependence at all.
+    for n_coll in (1e3, 2e5, 1e9):
+        assert root.coarsen_veto_threshold(n_coll) == pytest.approx(
+            AMR['info_loss_coarsen_threshold'])
+
+
+def test_noise_aware_floor_merges_what_the_constant_threshold_vetoes():
+    """The behaviour change the floor was built for, on the tree that stalled.
+
+    A BKW tree relaxed at cheap n_coll is exactly the regime the constant
+    threshold cannot serve: the per-particle noise floor is ~1/(mass*n_coll),
+    so at N_COLL=4e4 it sits well above 2e-4 and every low-mass family is
+    vetoed on measurement error. With the floor modelled, those families merge.
+
+    Asserted as a DIRECTION rather than a leaf count -- the count depends on
+    seed and step budget, but "strictly more merging, and only merging" is
+    structural. The physics cost of those extra merges is the separate
+    question the config table answers; here the point is only that the switch
+    does what it claims.
+    """
+    from src.config_0d import AMR
+
+    counts = {}
+    for noise_aware in (False, True):
+        root = build_tree(IC.bkw, kl_threshold=KL_FINE)
+        # Pinned to 'kl': this is a test of the KL variant's floor, and the
+        # shipped criterion is 'moment', which ignores coarsen_noise_aware.
+        relax(root, 25, n_coll=N_COLL, coarsen=True,
+              amr_cfg={**AMR, 'coarsen_criterion': 'kl',
+                       'coarsen_noise_aware': noise_aware})
+        counts[noise_aware] = len(root.get_leaves())
+
+    assert counts[False] == 176, 'constant threshold should hold this tree'
+    assert counts[True] < counts[False], (
+        f'noise-aware floor merged nothing the constant threshold vetoed '
+        f'({counts[True]} vs {counts[False]} leaves) — the criterion is not '
+        'reaching the coarsen decision at all')
 
 
 # ------------------------------------------------------------------ oracles
