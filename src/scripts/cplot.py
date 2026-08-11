@@ -82,7 +82,6 @@ def fit_leaf(leaf, b_thermal):
         return A, b, wx, wy, wz
 
     # Thermal fallback. b, w are fixed; A is recovered from n = A·Z.
-    print('do i get here.')
     b = b_thermal
     wx = wy = wz = 0.0
     sqrt_b = np.sqrt(b)

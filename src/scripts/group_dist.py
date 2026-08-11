@@ -34,10 +34,38 @@ import re
 
 import numpy as np
 import matplotlib.pyplot as plt
+from matplotlib.ticker import AutoMinorLocator
 from scipy.special import erf
 from scipy.interpolate import interp1d
 from ..config_1d import PHYS_SPACE, THRESHOLDS, CONSTANTS
 from ..physics.moments import invert
+from .shock_asymmetry import STYLE, PANEL_W, FS, LW, MS
+
+# Paper-figure encoding (see plot_fluxes_multi / plot_thickness_asymmetry):
+#   DSMC  = the reference -> neutral ink, SOLID LINE, no markers.
+#   MGME  = violet, and the total carries the OPEN CIRCLES.
+# This figure used to have it backwards (DSMC dashed+marked, MGME solid), which
+# inverted the only channel that carries code identity in the other figures.
+# The markers were there to thin out a dense bin grid (300 bins @ 40 m/s ~
+# 0.12 c_ref, i.e. ~100 bins in-window) -- a plain line does that better, and
+# markevery=5 was showing an arbitrary subsample, not the real bin resolution.
+# Per-group curves stay thin LINES: they are a decomposition (you read the
+# summation), and 12 marked curves would be unreadable. Group index is a
+# LADDER, so they take an ordinal violet ramp light->dark rather than viridis
+# (which now belongs to rho/T/T_x).
+C_DSMC = '#0b0b0b'
+C_TOTAL = '#4a3aa7'
+C_GROUP = '#b9b2dd'   # 'rules' style: one flat light violet for the boundaries
+
+# How the per-group decomposition is drawn:
+#   'fill'  -- each group filled to zero in an ordinal violet ramp. Shows each
+#              group's SHARE OF THE MASS at a glance, but is a lot of ink under
+#              the DSMC/MGME curve comparison that the figure is actually about.
+#   'rules' -- a light vertical rule at each group boundary, axis to curve.
+#              Same information content (each f_g equals the total on its own
+#              support, so the bands only encode where the cuts are), far less
+#              ink, curve comparison stays clean.
+GROUP_STYLE = 'rules'
 
 
 # ── Which Mach to plot. Per-Mach config in CONFIGS: MGME snapshot dir, DSMC
@@ -46,13 +74,20 @@ from ..physics.moments import invert
 # left, upstream beam on the right — with a little margin. Add an entry to plot
 # another Mach.
 MACH = 3
+# Fallback MGME snapshot dir for a Mach with no CONFIGS entry: the clean
+# 12-group sweep archive, one Ma{N} subdir per Mach. (Dir is named "12g" for
+# the requested group count; the actual leaf count after refinement is 13-15.)
+DATADIR_TMPL = 'simulation_data_12g/Ma{}'
 CONFIGS = {
     # Ma9: upstream beam vx/c_ref≈8.6, downstream peak≈2.2, tails ≈ -6.5..+11.
-    9: dict(datadir='simulation_data/Ma9_12g',
+    # NOTE: this used to point at the older standalone simulation_data/Ma9_12g
+    # (12 leaves, step 8000). Switched to the sweep archive so a Mach sweep is
+    # self-consistent -- every Mach then comes from the same set of runs.
+    9: dict(datadir='simulation_data_12g/Ma9',
             dsmc='../Panesi/dsmc_sweep/Ma9/vdist_all.dat',
             vx=(-10.0, 16.0, 1041), xlim=(-10.0, 15.0)),
     # Ma3: slower beam (u1/c_ref≈2.9, u2≈1.0); group bounds span ≈ -5.5..7.0.
-    3: dict(datadir='simulation_data/Ma3',
+    3: dict(datadir='simulation_data_12g/Ma3',
             dsmc='../Panesi/dsmc_sweep/Ma3/vdist_all.dat',
             vx=(-6.0, 8.0, 701), xlim=(-5.0, 7.0)),
 }
@@ -195,6 +230,19 @@ def main():
         MACH = a.mach
         DSMC_PATH = a.dsmc or f'../Panesi/dsmc_sweep/Ma{a.mach}/vdist_all.dat'
         OUT_PATH = a.out or f'plots/group_dist_ma{a.mach}.pdf'
+        # --mach must switch the MGME side too. It used to override only the
+        # DSMC path and the output name, so `--mach 9` happily wrote
+        # group_dist_ma9.pdf out of whatever DATADIR the module-level MACH had
+        # selected -- a mislabelled figure with no error anywhere.
+        if a.mach in CONFIGS:
+            cfg = CONFIGS[a.mach]
+            DATADIR = cfg['datadir']
+            VX_GRID = np.linspace(*cfg['vx'])
+            XLIM = cfg['xlim']
+        else:
+            # No tuned entry: take the sweep archive and auto-size the window
+            # from the group bounds once they're loaded (below).
+            DATADIR = DATADIR_TMPL.format(a.mach)
     if a.datadir is not None:
         DATADIR = a.datadir
     if a.dsmc is not None:
@@ -203,7 +251,7 @@ def main():
         OUT_PATH = a.out
 
     step = STEP if STEP is not None else _latest_matching_step()
-    plt.rcParams.update({'font.family': 'serif', 'mathtext.fontset': 'cm'})
+    plt.rcParams.update(STYLE)
     U = np.load(f'{DATADIR}/U{step}.npy')
     bounds = np.load(f'{DATADIR}/bounds{step}.npy')
     num_xj, num_groups, _ = U.shape
@@ -234,12 +282,15 @@ def main():
         print(f'(DSMC overlay skipped: {DSMC_PATH} not found)')
 
     fig, axes = plt.subplots(1, len(cell_idxs),
-                             figsize=(4 * len(cell_idxs), 4.5),
+                             figsize=(PANEL_W * len(cell_idxs), PANEL_W),
                              sharey=False)
     if len(cell_idxs) == 1:
         axes = [axes]
 
-    cmap = plt.cm.viridis(np.linspace(0, 0.9, num_groups))
+    # Ordinal violet ramp over group index (light = low vx group -> dark).
+    # Kept well below the top of the ramp so the darkest band stays clearly
+    # lighter than the total's line colour, which is drawn on top of it.
+    cmap = plt.cm.Purples(np.linspace(0.18, 0.62, num_groups))
 
     for ax, ci, frac in zip(axes, cell_idxs, STATIONS):
         f_total = np.zeros_like(VX_GRID)
@@ -259,11 +310,39 @@ def main():
         _trapz = getattr(np, 'trapezoid', np.trapz)
         area = float(_trapz(f_total, VX_GRID))
         scale = 1.0 / area if area > 0 else 1.0
-        for g, fg in group_curves:
-            ax.plot(VX_GRID, fg * scale, color=cmap[g], linewidth=1.0,
-                    alpha=0.8, label=f'g{g}: [{bounds[g,0]:.1f},{bounds[g,1]:.1f}]')
-        ax.plot(VX_GRID, f_total * scale, color='black', linewidth=1.5,
-                label='MGME total')
+        # Half-open clipping makes the groups a PARTITION of vx, so each f_g
+        # equals the total on its own support and 0 elsewhere. Drawn as filled
+        # bands under the total: as thin overlaid LINES they were invisible —
+        # each segment sits exactly on the total curve, so the ramp read as one
+        # smooth violet band with no visible group structure at all. Filling to
+        # zero makes the partition (and each group's share of the mass) the
+        # thing you actually see, with a hairline edge marking the boundaries.
+        # GROUP_STYLE picks how much ink that costs -- see the constant above.
+        if GROUP_STYLE == 'fill':
+            for g, fg in group_curves:
+                m = fg > 0
+                if not m.any():
+                    continue
+                ax.fill_between(VX_GRID, 0.0, fg * scale, where=m,
+                                facecolor=cmap[g], edgecolor='white',
+                                linewidth=LW * 0.35, interpolate=False, zorder=1)
+        else:
+            # Boundary rules: each group's support is an interval on vx, so the
+            # only thing the decomposition adds over the total is WHERE the cuts
+            # are. Draw each cut from the axis up to the curve.
+            f_at = np.interp(bounds[:, 0], VX_GRID, f_total * scale)
+            for g, _ in group_curves:
+                ax.vlines(bounds[g, 0], 0.0, f_at[g], color=C_GROUP,
+                          lw=LW * 0.5, zorder=1)
+            # Baseline the rules stand on, so they read as one comb rather than
+            # as free-floating stems.
+            ax.axhline(0.0, color=C_GROUP, lw=LW * 0.5, zorder=1)
+        # MGME total: open circles, subsampled so they read as symbols.
+        ax.plot(VX_GRID, f_total * scale, '-', color=C_TOTAL, lw=LW * 0.8,
+                zorder=3)
+        mk = slice(None, None, max(1, len(VX_GRID) // 45))
+        ax.plot(VX_GRID[mk], (f_total * scale)[mk], 'o', mfc='none',
+                mec=C_TOTAL, mew=LW * 0.6, ms=MS**0.5, zorder=3)
 
         # DSMC overlay: nearest cell by density fraction. Per-cell match info
         # goes in the title; the legend entry stays generic so a single shared
@@ -275,22 +354,37 @@ def main():
             c = cells[ix_arr[j]]
             # DSMC c['fx'] is already a unit-area pdf (loader divides mass-per-bin
             # by the bin width), so it plots directly on the same ∫f dvx = 1 scale.
-            ax.plot(c['v'], c['fx'], '--', color='crimson', markersize=5,
-                    marker='o', markerfacecolor='none',
-                    markeredgecolor='crimson', markeredgewidth=1.0,
-                    linewidth=1.0, alpha=0.9, markevery=DSMC_MARKEVERY,
-                    label='DSMC')
+            # DSMC = solid reference line, no markers (the bin grid is dense).
+            ax.plot(c['v'], c['fx'], '-', color=C_DSMC, lw=LW, zorder=4)
             dsmc_title = f'\nDSMC cell {ix_arr[j]} (ddn={c["ddn"]:.2f})'
 
         ax.set_xlim(*XLIM)
-        ax.set_xlabel(r'$v_x / c_{\mathrm{ref}}$', fontsize=18)
-        ax.tick_params(labelsize=10)
+        ax.set_xlabel(r'$v_x / c_{\mathrm{ref}}$')
+        ax.xaxis.set_minor_locator(AutoMinorLocator())
+        ax.yaxis.set_minor_locator(AutoMinorLocator())
+        # Station tag inside the panel, like the M_inf tag on the other figures.
+        ax.text(0.04, 0.94, rf'$\rho^* = {frac:.2f}$', transform=ax.transAxes,
+                ha='left', va='top', fontsize=FS * 1.15)
 
-    axes[0].set_ylabel(r'$f(v_x)$', fontsize=18)
+    axes[0].set_ylabel(r'$f(v_x)$')
 
-    # Shared legend below the panels (multi-column) so it never overlaps the
-    # curves. ncol is capped at 5 so ~9 entries land in 2 compact rows.
-    plt.tight_layout(rect=[0, 0.10, 1, 1])
+    # Key in the first panel, middle left. Every station has a long thin
+    # low-density tail on the left, so that region is empty at mid height in
+    # all Machs -- unlike the right side, where the upstream beam peak lands on
+    # top of the legend at high Mach. (Upper LEFT is taken by the rho* tag.)
+    # Only the two CODES are keyed: the group marks are self-evident
+    # scaffolding, and a third entry for them made the legend look like a
+    # three-quantity comparison when the figure compares exactly two.
+    handles = [
+        plt.Line2D([], [], color=C_DSMC, lw=LW, label='DSMC'),
+        plt.Line2D([], [], color=C_TOTAL, lw=LW * 0.8, marker='o', mfc='none',
+                   mew=LW * 0.6, ms=MS**0.5, label='MGME'),
+    ]
+    axes[0].legend(handles=handles, loc='center left', frameon=False,
+                   fontsize=FS * 0.85, handlelength=1.5, handletextpad=0.5,
+                   borderaxespad=0.3, labelspacing=0.35)
+
+    plt.tight_layout(w_pad=0.4)
     plt.savefig(OUT_PATH, bbox_inches='tight')
     print(f'wrote {OUT_PATH}  (step {step}, density fracs {STATIONS})')
 
