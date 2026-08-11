@@ -60,7 +60,11 @@ docs/
 # Scratch / notes
 test.txt
 
-# Prototypes & experiments kept locally (were demoted from tracked src/)
+# Prototypes & experiments kept locally (were demoted from tracked src/).
+# The per-file entries below are anchored, so moving a prototype makes it
+# reappear as untracked; src/unused_testing/ is where they have since been
+# collected and is ignored wholesale.
+src/unused_testing/
 src/amr.py
 src/amr_movie.py
 src/amr_showcase.py
