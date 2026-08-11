@@ -78,6 +78,81 @@ def amr_info_loss_threshold(amr_cfg):
     return amr_cfg.get('info_loss_coarsen_threshold', np.inf)
 
 
+# --- Calibration of the coarsen criterion's OWN error floor -----------------
+#
+# `coarsen_info_loss` does not return KL_true. It returns
+#
+#     measured dS/n  =  KL_true  +  bias(h)  +  noise(m, n_coll)
+#
+# and at production settings BOTH error terms exceed a 2e-4 structural budget,
+# which is why a constant threshold vetoed 85% of candidate merges at 4096
+# groups and the tree stalled. The two constants below model those terms so the
+# veto compares the signal against the floor the estimator actually has, rather
+# than against a fixed number. They are properties of the ESTIMATOR — sample
+# resolution and the collision sampler — not of the physics, so they do not
+# change with the initial condition. See AMR_CRITERION_DESIGN.md for the
+# measurements and for the four bias fixes that were tried and failed.
+#
+# BIAS. Measured on an exactly-mergeable family (8 octree children carrying the
+# exact truncated-Maxwellian moments of one Maxwellian, so KL_true = 0
+# identically and no MC noise exists), by child sample nodes per axis:
+#
+#       n:      4         8        15        30        60
+#    dS/n:  9.24e-3   4.98e-4   3.33e-5   1.95e-6   1.22e-7
+#
+# Successive log-log slopes are -4.21, -4.30, -4.09, -4.00, i.e. h^4 — the fits
+# recover lam to O(h^2) and KL is quadratic in (delta lam). B = 2.0 pins the
+# n = 8 production point exactly (2.0/8^4 = 4.9e-4); it runs ~15% low at n = 4
+# and ~20% high at n >= 15, which is well inside the margin this floor needs.
+COARSEN_BIAS_COEFF = 2.0
+#
+# NOISE. Each child's moments carry independent MC error from collide's pair
+# sampling, which reads as information the parent cannot represent. The ABSOLUTE
+# KL noise of a family is ~ C * n_children / n_coll, independent of mass, so per
+# particle it scales as 1/(merged_n * n_coll). Three independent measurements:
+#
+#   source                       groups   mass/leaf   n_coll   dS/n
+#   AMR.md noise-floor study        64      1.6e-2      2e5    7.4e-5
+#   4096-group census, no empties  4096     2.4e-4      2e5    4.95e-3
+#   4096-group census, no empties  4096     2.4e-4      8e5    1.91e-3
+#
+# Row 1 gives C = 0.237, row 2 (after subtracting the 5e-4 bias) C = 0.217 —
+# 6% apart from datasets taken independently. 0.22 splits them.
+COARSEN_NOISE_COEFF = 0.22
+
+
+def _nodes_per_axis(node):
+    """Sample nodes along the WORST-resolved axis of a leaf.
+
+    The bias term is set by the coarsest direction, so this takes the min
+    rather than a mean — on the isotropic 0-D master grid all three agree
+    anyway, but the 1-D shock grid is anisotropic (spacing 0.01, 1.0, 1.0).
+    Mirrors _axis_grid_for_leaf's count exactly.
+    """
+    counts = []
+    for dx, (lo, hi) in ((VelocityGroup._dx_master, node.xbounds),
+                         (VelocityGroup._dy_master, node.ybounds),
+                         (VelocityGroup._dz_master, node.zbounds)):
+        counts.append(max(int(round((hi - lo) / dx)), 1))
+    return min(counts)
+
+
+def coarsen_error_floor(merged_n, n_children, nodes_per_axis, n_coll,
+                        margin=3.0):
+    """The estimator's own bias + noise floor, in nats per particle.
+
+    A family whose measured loss sits below this is indistinguishable from an
+    exactly-mergeable one: nothing in the measurement is signal. `margin`
+    multiplies the NOISE term only — noise is a random variate and the veto
+    should sit some standard deviations above its typical size, whereas the
+    bias is a deterministic offset that is already where it is.
+    """
+    floor = COARSEN_BIAS_COEFF / float(nodes_per_axis) ** 4
+    if merged_n > 0.0 and n_coll > 0:
+        floor += margin * COARSEN_NOISE_COEFF * n_children / (merged_n * n_coll)
+    return floor
+
+
 def _axis_grid_for_leaf(dx, lo, hi):
     """
     Per-leaf 1-D sample grid: strictly-interior MIDPOINT quadrature nodes
@@ -492,6 +567,126 @@ class VelocityGroup:
         kl = float(np.sum(p_nz * np.log(p_nz / q_nz)))
 
         self.kl_accum += kl
+
+    def coarsen_veto_threshold(self, n_coll, amr_cfg=None):
+        """
+        Veto threshold for merging THIS node's children, in nats per particle.
+
+            thr = thr_struct + bias(h) + k * noise(merged_n, n_coll)
+
+        `thr_struct` (config `info_loss_coarsen_threshold`) is the genuine
+        information budget: how much structure the run is willing to destroy
+        per particle. It is now a PHYSICAL knob — independent of n_coll and of
+        group count — because the two n_coll-dependent terms it used to have to
+        straddle are modelled explicitly by coarsen_error_floor.
+
+        WHY THIS IS NOT A CONSTANT. The measured loss is per particle, but its
+        MC noise floor scales as 1/(mass * n_coll). A constant threshold is
+        therefore incoherent: it vetoes SMALL leaves hardest, which are exactly
+        the ones that should merge. At 4096 groups / n_coll 2e5 the noise floor
+        alone is 4.5e-3, 22x the shipped 2e-4, so 85% of candidate families were
+        refused a merge on the estimator's own error and the tree stalled at
+        ~2600 leaves with a permanent tail of dead corner leaves.
+
+        This is the mirror image of the bug the per-particle normalization fixed
+        (see coarsen_info_loss): raw KL scaled WITH mass so small groups never
+        vetoed; per-particle KL made their noise scale with 1/mass so they
+        always vetoed. The right object is neither — it is KL measured against
+        its own noise floor.
+
+        Rejected alternative: EMA the measured loss over steps. The noise
+        VARIANCE would average down, but E[KL_noise] > 0 is a positive bias, not
+        a zero-mean fluctuation, so averaging moves nothing.
+
+        n_coll is passed in rather than read from config because the criterion
+        must track the value the CALLER is actually colliding with — the tests
+        run at n_coll well below production, and the threshold has to move with
+        them or they measure a different criterion than the driver uses.
+
+        WHY THIS IS OFF BY DEFAULT. It removes the stall it was designed to
+        remove, and does not over-coarsen by this codebase's own refinement
+        standard — but <v^4>, which the closure does not transport, costs 3-5x
+        against a coarsening-off control at equal time (0.31% -> 1.49% on the
+        4096-group BKW tree). That is the KL family of criteria being too
+        permissive for untransported moments rather than a fault in this floor,
+        and it means the structural budget needs calibrating in units of moment
+        error before this is safe to enable. See AMR['coarsen_noise_aware'] in
+        config_0d for the full measurement table.
+        """
+        cfg = VelocityGroup._amr_cfg if amr_cfg is None else amr_cfg
+        thr_struct = amr_info_loss_threshold(cfg)
+        if (not cfg.get('coarsen_noise_aware', False)
+                or not np.isfinite(thr_struct) or not self.children):
+            return thr_struct
+
+        merged_n = float(sum(c.mu[0] for c in self.children if c.mu is not None))
+        nodes = min(_nodes_per_axis(c) for c in self.children)
+        return thr_struct + coarsen_error_floor(
+            merged_n, len(self.children), nodes, n_coll,
+            margin=cfg.get('coarsen_noise_margin', 3.0))
+
+    def coarsen_allowed(self, dS, n_coll, n_total, amr_cfg=None):
+        """
+        Decide one merge. Returns (allow, score, threshold) — the extra two for
+        logging, so a run's decisions can be read back without re-deriving them.
+
+        Selected by AMR['coarsen_criterion']:
+
+        'kl' — compare the measured loss against a budget in nats per
+        particle, optionally widened by the estimator's own error floor
+        (coarsen_noise_aware). The unit problem: nats have no fixed exchange
+        rate with the moment errors that actually matter, and worse, the
+        entropy deficit of a relaxing distribution decays at ~2.1x the rate of
+        the <v^4> deficit (measured on exact BKW: 0.705 vs 0.333), because KL is
+        quadratic in the deviation from Maxwellian where a moment deficit is
+        linear. A KL budget therefore retires structure ahead of the moments it
+        stands in for, and no constant fixes that — the gap widens as the run
+        relaxes.
+
+        'moment' (default since 2026-08-10) — convert the loss into the <v^4>
+        error the merge would introduce and compare THAT against a tolerance:
+
+            y_hat = c * phi * sqrt(dS/n),    phi = merged_n / n_total
+
+        Measured over 6256 families on a 512-group BKW relaxation
+        (scratchpad/nats_to_moments.py): in the top mass decile, where dS/n
+        sits above its own noise floor, corr(log dS/n, log |dm4|/m4) = +0.874
+        and c = 0.23 with a 1.3x median-to-p90 spread. c is taken from that
+        decile rather than the whole-population median (0.083) deliberately:
+        over-predicting the cost errs toward vetoing.
+
+        WHY THIS SHAPE FIXES BOTH FAILURES. The tolerance implied on dS/n is
+        (y_tol/(c*phi))^2, which scales as 1/phi^2, while the noise floor scales
+        as 1/phi. They cross at phi* = y_tol^2 * n_coll / (8*k*C*c^2) — about
+        0.7% of the mass at y_tol=1e-4, n_coll=2e5. Below phi*, merging a family
+        whose loss is unmeasurable is SAFE, because its moment cost is bounded
+        by its mass however the KL reads: that unstalls the fine end. Above
+        phi*, the tolerance binds first and "below the noise floor" must not
+        license a merge: that blocks the coarse-end merges which did the damage
+        (in the 4096-group run the error jumps +0.39% at 120 leaves to +1.46% at
+        36 leaves — the late, high-mass merges, not the early ones).
+
+        The raw dS/n is used, noise and all. It is an over-estimate of the true
+        loss, so the predicted cost is an over-estimate too — conservative in
+        the direction that matters.
+
+        Calibration caveats: c is fit to <v^4> and does NOT transfer to <v^6>
+        (free-fit exponent 0.92, not 0.5), and 46% of families were excluded
+        from the fit for having an unfitted child.
+        """
+        cfg = VelocityGroup._amr_cfg if amr_cfg is None else amr_cfg
+
+        if cfg.get('coarsen_criterion', 'kl') != 'moment':
+            thr = self.coarsen_veto_threshold(n_coll, cfg)
+            return dS <= thr, dS, thr
+
+        tol = cfg.get('coarsen_m4_tolerance', 0.0)
+        if not (n_total > 0) or not np.isfinite(dS) or dS < 0:
+            return False, np.inf, tol
+        merged_n = float(sum(c.mu[0] for c in self.children if c.mu is not None))
+        phi = merged_n / n_total
+        y_hat = cfg.get('coarsen_moment_coeff', 0.23) * phi * math.sqrt(dS)
+        return y_hat <= tol, y_hat, tol
 
     def coarsen_info_loss(self):
         """

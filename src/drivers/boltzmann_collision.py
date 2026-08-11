@@ -9,7 +9,7 @@ from ..config_0d import (
     INITIAL_CONDITION_PARAMS,
 )
 from ..amr import (VelocityGroup, initial_refine, fit_maxent_weights,
-                   amr_info_loss_threshold, mu_is_realizable)
+                   mu_is_realizable)
 from ..physics.grid import calculate_velocity_grid
 from ..physics.collide import collide, seed_collide
 from ..physics.initial_conditions import get_initial_condition
@@ -265,8 +265,11 @@ def run_simulation():
         # like BKW relaxation, where the rate criterion alone would
         # prematurely coarsen and inflate the entropy display).
         rate_threshold = AMR['rate_coarsen_threshold']
-        info_threshold = amr_info_loss_threshold(AMR)
         expected_children = 8 if AMR.get('split_mode', 'binary') == 'octree' else 2
+        # From mu, so empty leaves still count: they hold mass, and a family's
+        # share of the tree is what sets the moment cost of merging it.
+        n_total = sum(float(l.mu[0]) for l in root.get_leaves()
+                      if l.mu is not None)
         checked_parents = set()
         for leaf in list(root.get_leaves()):
             if leaf.parent is None:
@@ -294,14 +297,20 @@ def run_simulation():
             # and the parent's larger box almost always fits cleanly.
             if all(c.rate_ema < rate_threshold for c in children):
                 dS = parent.coarsen_info_loss()
-                if dS > info_threshold:
+                # One decision function, shared with validate_0d.coarsen_pass
+                # so the tested criterion and the run criterion cannot drift.
+                # Which quantity gets compared is AMR['coarsen_criterion'].
+                allow, score, threshold = parent.coarsen_allowed(
+                    dS, n_coll, n_total)
+                if not allow:
                     # Structure veto: children captured non-Maxwellian
                     # detail that the parent box would lose. Wait.
                     continue
                 rates_str = ', '.join(f'{c.rate_ema:.4f}' for c in children)
                 print(f't={t}: coarsening {len(children)} children -> '
                       f'(x={parent.xbounds},y={parent.ybounds},z={parent.zbounds}), '
-                      f'rates=[{rates_str}], dS={dS:.5f}')
+                      f'rates=[{rates_str}], dS={dS:.5f}, '
+                      f'score={score:.3e} (thr {threshold:.3e})')
                       
                 parent.merge_children(current_t=t)
 

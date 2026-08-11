@@ -217,19 +217,27 @@ def marginal_x(root, vx):
     return out
 
 
-def coarsen_pass(root, t, amr_cfg=None):
+def coarsen_pass(root, t, amr_cfg=None, n_coll=None):
     """One coarsening sweep, mirroring the driver's (boltzmann_collision.py).
 
     Kept here so the coarsening tests exercise the same decision logic the
     driver uses rather than a re-implementation that could drift from it.
     Returns the number of merges applied.
-    """
-    from ..amr import amr_info_loss_threshold
 
+    n_coll must be the value the caller is actually colliding with: the veto
+    threshold carries an MC-noise term that scales as 1/n_coll, so passing the
+    config default while relaxing at a cheaper setting would apply a criterion
+    stricter than the run deserves and nothing would merge.
+    """
     cfg = AMR if amr_cfg is None else amr_cfg
     rate_threshold = cfg['rate_coarsen_threshold']
-    info_threshold = amr_info_loss_threshold(cfg)
+    n_coll = COLLISION_PARAMS['n_coll'] if n_coll is None else n_coll
     expected = 8 if cfg.get('split_mode', 'binary') == 'octree' else 2
+    # Total mass, for the mass fraction the 'moment' criterion needs. Taken
+    # from mu (not from the fits) so empty leaves still count -- they hold
+    # mass, and a family's share of the tree is what sets its moment cost.
+    n_total = sum(float(l.mu[0]) for l in root.get_leaves()
+                  if l.mu is not None)
 
     merges, seen = 0, set()
     for leaf in list(root.get_leaves()):
@@ -246,20 +254,30 @@ def coarsen_pass(root, t, amr_cfg=None):
             continue
         if not all(c.rate_ema < rate_threshold for c in children):
             continue
-        if parent.coarsen_info_loss() > info_threshold:
+        allow, _, _ = parent.coarsen_allowed(
+            parent.coarsen_info_loss(), n_coll, n_total, cfg)
+        if not allow:
             continue                      # structure veto
         if parent.merge_children(current_t=t):
             merges += 1
     return merges
 
 
-def relax(root, n_t, dt=None, n_coll=None, seed=0, record=None, coarsen=False):
+def relax(root, n_t, dt=None, n_coll=None, seed=0, record=None, coarsen=False,
+          amr_cfg=None):
     """Run the collide -> Euler -> refit cycle on a fixed partition.
 
     `coarsen=True` additionally runs the driver's coarsen sweep each step, and
     with it the AMR signal updates (update_rate / accumulate_kl) the sweep's
     gates read. Default stays False: scoring "error at N groups" needs N to
-    hold still. Splitting is never run here either way.
+    hold still. Splitting is never run here either way, so a coarsening run
+    measures the merge criterion in ISOLATION -- which is the right unit for
+    judging that criterion, but note the driver's split pass cannot rescue a
+    tree this over-coarsens either: its gates sit far above anything 0-D
+    relaxation produces (see AMR['coarsen_noise_aware'] in config_0d).
+
+    `amr_cfg` overrides the config the coarsen sweep reads, for tests that need
+    a criterion variant without mutating the shipped AMR dict.
 
     Mirrors the driver's inner loop (same collide call, same forward Euler on
     mu, same stale-fit-on-failure fallback, same empty-leaf reactivation) minus
@@ -345,7 +363,7 @@ def relax(root, n_t, dt=None, n_coll=None, seed=0, record=None, coarsen=False):
                 leaf.accumulate_kl()
 
         if coarsen:
-            coarsen_pass(root, step)
+            coarsen_pass(root, step, amr_cfg=amr_cfg, n_coll=n_coll)
 
     hist.append({'t': n_t * dt, 'n_groups': len(root.get_leaves()),
                  **reconstruct(root)})

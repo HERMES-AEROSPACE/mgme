@@ -230,6 +230,13 @@ def apply_coarsens(root, U, lam_cache, AMR_cfg, t):
 
     expected_n        = 8 if AMR_cfg.get('split_mode', 'binary') == 'octree' else 2
     rate_threshold    = AMR_cfg['rate_coarsen_threshold']
+    # Deliberately the CONSTANT threshold, not the 0-D driver's per-family
+    # noise-aware one (VelocityGroup.coarsen_veto_threshold). Coarsening is off
+    # in 1-D (`rate_coarsen_threshold: 0`), and the noise/bias calibration
+    # behind that threshold is 0-D-specific: it assumes octree children on an
+    # isotropic master grid, while the shock splits binary along vx on a
+    # spacing of (0.01, 1.0, 1.0). Re-measure with the exact-Maxwellian harness
+    # before adopting it here — see AMR_CRITERION_DESIGN.md open question 4.
     info_threshold    = amr_info_loss_threshold(AMR_cfg)
 
     merges = []

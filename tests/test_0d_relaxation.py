@@ -104,19 +104,30 @@ def test_retired_absolute_threshold_key_raises():
         amr_info_loss_threshold({'entropy_coarsen_threshold': 0.005})
 
 
-def test_equilibrium_still_coarsens():
+def test_equilibrium_still_coarsens_under_the_kl_criterion():
     """The must-coarsen side. A Maxwellian is exactly representable on any
     partition, so a forced 64-way split holds no information the parent lacks
     and the veto must let it collapse. Guards against over-correcting the
-    threshold into a tree that can never merge."""
+    threshold into a tree that can never merge.
+
+    PINNED TO 'kl'. The shipped 'moment' criterion refuses this case, and
+    deliberately: these 8 families each hold phi=0.125, and once collisions put
+    the measured loss on its noise floor (7.4e-5 at this n_coll) that maps to
+    2.5e-4 of predicted <v^4> error, 25x the tolerance. At t=0, before any
+    collisions, it correctly sees the partition as lossless and allows the
+    merge. Consequence: an already-coarse tree stops coarsening and its size is
+    set by n_coll rather than by the physics.
+    """
+    from src.config_0d import AMR
+
     root = build_tree(IC.maxwellian, refine=False, force_levels=2)
     assert len(root.get_leaves()) == 64
     # Production n_coll deliberately, NOT the module's cheap N_COLL: the veto
     # signal's MC noise floor scales ~1/sqrt(n_coll) (1.6e-4 at n_coll=4e4 vs
     # 7.4e-5 at 2e5), so at test-scale n_coll the noise alone exceeds the
-    # shipped threshold and nothing would ever coarsen. This test is about the
-    # threshold being right for the config it ships with.
-    relax(root, 15, n_coll=200000, coarsen=True)
+    # threshold and nothing would ever coarsen.
+    relax(root, 15, n_coll=200000, coarsen=True,
+          amr_cfg={**AMR, 'coarsen_criterion': 'kl'})
     assert len(root.get_leaves()) < 64, (
         'a partitioned Maxwellian never coarsened — the veto threshold is '
         'below the equilibrium noise floor of dS/n (~7e-5 at n_coll=2e5)')

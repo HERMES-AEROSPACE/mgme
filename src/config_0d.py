@@ -116,18 +116,17 @@ AMR = {
     # 176-group BKW tree eroded to 57. Reading the retired key now raises — the
     # two values are not interchangeable. See amr.group.coarsen_info_loss.
     #
-    # !! THIS VALUE IS TIED TO n_coll !! dS/n has a Monte-Carlo noise floor
-    # that scales ~1/sqrt(n_coll), measured on a 64-group equilibrium
-    # Maxwellian after 30 quiet steps (median / max):
-    #     n_coll=2e6   4.1e-5 / 4.5e-5
-    #     n_coll=2e5   7.4e-5 / 9.4e-5      <- shipped n_coll
-    #     n_coll=4e4   1.6e-4 / 3.0e-4
-    #     n_coll=1e4   6.7e-4 / 1.0e-3
-    # The threshold must sit ABOVE that floor or nothing ever coarsens, and
-    # below the structure signal. 2e-4 is ~2x the max noise at n_coll=2e5 while
-    # the 176-group BKW signal is ~1e-2 early, i.e. ~50x margin. LOWER n_coll
-    # ALSO NEEDS A HIGHER THRESHOLD — at n_coll=1e4 this value would freeze the
-    # partition permanently. Re-measure if you change n_coll.
+    # NO LONGER TIED TO n_coll (changed 2026-08-10). This is now the STRUCTURAL
+    # budget only: how much genuine information per particle a merge may
+    # destroy. The estimator's own bias and MC-noise floor are added on top,
+    # per family, by VelocityGroup.coarsen_veto_threshold — see
+    # coarsen_noise_margin below and amr.group.coarsen_error_floor.
+    #
+    # It used to have to straddle both, which does not work: the noise floor
+    # scales as 1/(mass * n_coll), so one constant cannot sit above it for a
+    # 2.4e-4-mass leaf and below the structure signal for a 1.6e-2-mass one.
+    # At 4096 groups the floor was 4.5e-3 — 22x this value — and 85% of
+    # candidate merges were vetoed on measurement error alone.
     #
     # KNOWN LIMIT: this does NOT stop the shipped 8-group tree collapsing on
     # BKW, only delays it (t=2.6 -> 3.3). At 8 groups the surrogate captures so
@@ -136,6 +135,99 @@ AMR = {
     # threshold separates them. That is the self-confirming-veto limitation in
     # AMR.md, and it needs a speculative refinement probe, not tuning.
     'info_loss_coarsen_threshold': 2e-4,
+    # Add the estimator's own bias + MC-noise floor to the veto threshold, per
+    # family (VelocityGroup.coarsen_veto_threshold). OFF: the criterion this
+    # replaces was over-strict, but its strictness turns out to be load-bearing.
+    #
+    # !! TRIED AND MEASURED 2026-08-10 — READ BEFORE TURNING THIS ON !!
+    # 60 steps of BKW at n_coll=2e5, versus the same tree with coarsening off
+    # ('ctrl') and with the constant threshold ('old'). <v^4> is the honest
+    # metric: the closure does not transport it, so it is a real prediction.
+    # Leaf count is NOT — BKW relaxes to equilibrium, so the correct partition
+    # coarsens on its own and a smaller tree proves nothing on its own.
+    #
+    #  tree   mode  leaves end  frozen  <v^4> err end
+    #  4096   ctrl     4096       597       +0.31%
+    #  4096   old      2528       240       +0.20%     <- the documented stall
+    #  4096   new        15         0       +1.49%
+    #   512   ctrl       512       105       +1.13%
+    #   512   old        428        41       +1.17%
+    #   512   new          1         0       +2.16%
+    #   176   ctrl/old/new: 176 leaves in all three, +0.24% — no change at all
+    #
+    # It PASSES what it was designed for: the ~2500-leaf stall is gone, the
+    # frozen-leaf tail goes 597 -> 0, the entropy floor beats the 1e-3 target.
+    # And it does NOT over-coarsen by this codebase's own refinement standard —
+    # refining the EXACT BKW solution at each time asks for 176/120/8/1 groups
+    # at t=0/1/2/3 (KL 0.01), so both 'new' and (far more so) 'old' stay finer
+    # than the physics deserves throughout.
+    #
+    # WHAT IS WRONG is the accuracy at equal time: <v^4> costs 3-5x versus the
+    # coarsening-off control, and already at t=1 where BKW is still strongly
+    # non-Maxwellian. That is the KL family of criteria being too permissive for
+    # untransported moments — the same effect as KL_threshold=0.04 stopping at 8
+    # groups with <v^4> 9.5% off (see that knob above) — not a defect this floor
+    # introduced. It just gets the tree to the KL criterion's own target faster
+    # than the stall was allowing.
+    #
+    # So the blocker is UNITS: info_loss_coarsen_threshold is a KL budget in
+    # nats/particle with no established mapping to moment error. Calibrate it
+    # against <v^4>-vs-control before turning this on. Secondary but real:
+    # merging is a ratchet — 0.0% of leaves clear rate_split_threshold (max
+    # rate_ema 2.1e-4 vs 5e-3; max kl_accum 5.8e-3 vs KL_accum_threshold 0.5),
+    # so nothing re-refines if a merge was wrong (AMR_CRITERION_DESIGN.md open
+    # questions 1 and 3).
+    'coarsen_noise_aware': False,
+    # Safety factor on the MC-noise part of the coarsen floor (the bias part is
+    # deterministic and takes no margin). The floor models the TYPICAL noise;
+    # k=3 asks a family to beat it by 3x before its loss counts as structure.
+    # Only read when coarsen_noise_aware is on.
+    'coarsen_noise_margin': 3.0,
+    # Which quantity the merge veto compares. See VelocityGroup.coarsen_allowed.
+    #   'moment' (default) — the <v^4> error the merge would introduce, vs the
+    #              tolerance below. Converts through y = c*phi*sqrt(dS/n), phi
+    #              the family's mass fraction.
+    #   'kl'     — information loss in nats/particle vs the budget above. The
+    #              pre-2026-08-10 criterion; keep for reproducing old runs.
+    #
+    # DEFAULT CHANGED TO 'moment' 2026-08-10. Nats cannot be made to work at
+    # any threshold: the entropy deficit of a relaxing distribution decays
+    # ~2.1x faster than the <v^4> deficit (0.705 vs 0.333, exact BKW), because
+    # KL is quadratic in the deviation from Maxwellian where a moment deficit
+    # is linear, so a KL budget always retires structure ahead of the moments
+    # it stands in for and the gap WIDENS as the run relaxes.
+    #
+    # 4096-group BKW, 60 steps, n_coll=2e5 (leaves / frozen / |m4err| end):
+    #   coarsening off      4096 / 595 / 0.291%
+    #   'kl', 2e-4          2689 / 284 / 0.182%
+    #   'moment', 1e-5      1807 /  65 / 0.101%    <- shipped
+    # i.e. 2.3x fewer groups AND ~3x better <v^4> than not coarsening at all,
+    # because it retires the frozen leaves whose mass was held out of the
+    # dynamics. Bimodal, scored on the deviator's exact exp(-t/2) decay: 288
+    # leaves reproduce the rate as well as the full 512 do (0.5207 vs 0.5177,
+    # exact 0.5).
+    #
+    # IT IS NOT FREE, and the 4096 row is the favourable case: that tree is
+    # over-refined for n_coll=2e5, so retiring its 595 frozen leaves wins more
+    # than the merges cost. On an ALREADY well-matched tree the trade goes the
+    # other way — 512-leaf BKW to 288 leaves moves the late-time deficit floor
+    # from 2.1e-4 to 9.2e-4 in <v^4> and 6.7e-4 to 4.3e-3 in <v^6> (exact:
+    # 5.7e-4 and 1.7e-3). <v^6> pays disproportionately because c is fit to
+    # <v^4>; see coarsen_moment_coeff. Lower the tolerance if a run is scored
+    # on moments above the fourth.
+    'coarsen_criterion': 'moment',
+    # Per-merge <v^4> tolerance, RELATIVE. Only read for 'moment'. This is a
+    # per-family budget and a run makes many merges, so the run-level error is
+    # larger — treat it as a knob to calibrate against a validate_0d run, not
+    # as a promise about the total. 1e-4 also works (4x group reduction at
+    # coarsening-off accuracy); 1e-3 does NOT (4x the error for 15% fewer
+    # leaves — that is the handful of large-phi merges doing the damage).
+    'coarsen_m4_tolerance': 1e-5,
+    # c in y = c*phi*sqrt(dS/n). 0.23 is the high-signal (top mass decile)
+    # value, deliberately above the whole-population median 0.083: over-stating
+    # the cost errs toward refusing the merge. Fit to <v^4>; does NOT transfer
+    # to <v^6> (free exponent 0.92 there, not 0.5).
+    'coarsen_moment_coeff': 0.23,
     'min_lifetime': 1,      # minimum steps before coarsening allowed
     'max_depth': 4,
     # 'octree' (default): each split halves all 3 axes simultaneously, 1->8 children.
