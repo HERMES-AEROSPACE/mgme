@@ -22,7 +22,7 @@ from src.amr.shock_amr import (bounds_list_from_leaves, apply_splits,
                                 apply_coarsens)
 from src.physics.grid import calculate_velocity_grid
 from src.physics.collide import collide
-from src.shock_helper import ic, KT_central2, generate_regular_samples, calc_flux_int
+from src.shock_helper import ic, KT_central2, KT_central2_v2, generate_regular_samples, calc_flux_int
 from joblib import Parallel, delayed, parallel_backend
 from numba import types
 from scipy import special
@@ -167,6 +167,13 @@ def test_end_to_end():
 
         k1_f = KT_central2(U, F1, numXj, num_groups, dt, dx, bounds_list, 1.0,
                            True, 1.0)
+        # M0 guard: the interface-loop transport must match the legacy per-cell
+        # form to ~1e-13 on these REAL (post-collide, limiter-active) fields.
+        k1_f_v2 = KT_central2_v2(U, F1, numXj, num_groups, dt, dx, bounds_list,
+                                 1.0, True, 1.0)
+        assert np.allclose(k1_f_v2, k1_f, rtol=0.0, atol=1e-13), \
+            'KT_central2_v2 diverged from KT_central2 on real fields: ' \
+            'max|diff|={:.3e}'.format(np.max(np.abs(k1_f_v2 - k1_f)))
         U += (k1_f + k1_c) * dt
         k1_c_prev = k1_c
 
