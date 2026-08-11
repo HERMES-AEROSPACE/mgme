@@ -1,21 +1,19 @@
 import os
 import numpy as np
-from scipy import special
-from scipy.stats import qmc, norm
 from ..config_0d import (
     VELOCITY_SPACE,
-    GROUP_PARAMS,
     MASTER_GRID,
     AMR,
-    COLLISION_PARAMS
+    COLLISION_PARAMS,
+    INITIAL_CONDITION,
+    INITIAL_CONDITION_PARAMS,
 )
-from ..amr import VelocityGroup, initial_refine, fit_maxent_weights
+from ..amr import (VelocityGroup, initial_refine, fit_maxent_weights,
+                   amr_info_loss_threshold, mu_is_realizable)
 from ..physics.grid import calculate_velocity_grid
-from ..physics.collide import collide
-from ..physics.moments import calc_moment
+from ..physics.collide import collide, seed_collide
+from ..physics.initial_conditions import get_initial_condition
 from ..banner import print_banner
-import copy
-import sys
 from numba import types
 
 
@@ -42,15 +40,26 @@ def run_simulation():
     print_banner()
     key_type = types.UniTuple(types.int64, 2)
     
-    # Get velocity space grid.
+    # Velocity-space grid. Used ONLY to evaluate f0 during initial_refine and
+    # to supply the clamp bounds below -- f itself is never stored on it. The
+    # per-leaf sample spacing comes from MASTER_GRID, not from this grid.
     cx_vec, cy_vec, cz_vec, cx, cy, cz = calculate_velocity_grid(VELOCITY_SPACE)
-    dx = np.abs(cx_vec[1] - cx_vec[0])
-    dy = np.abs(cy_vec[1] - cy_vec[0])
-    dz = np.abs(cz_vec[1] - cz_vec[0])
 
     CX_LB = cx_vec[0];  CX_UB = cx_vec[-1]
     CY_LB = cy_vec[0];  CY_UB = cy_vec[-1]
     CZ_LB = cz_vec[0];  CZ_UB = cz_vec[-1]
+
+    # collide() clamps post-collision velocities into [CX_LB, CX_UB] etc before
+    # looking up the destination group, so these MUST be the same box the AMR
+    # root covers. If VELOCITY_SPACE were the wider of the two, a clamped
+    # velocity could land outside every leaf and find_group's fallback would
+    # dump its moments into leaf 0.
+    if not np.allclose([[CX_LB, CX_UB], [CY_LB, CY_UB], [CZ_LB, CZ_UB]],
+                       np.array(MASTER_GRID['bounds'], dtype=float)):
+        raise ValueError(
+            'VELOCITY_SPACE ranges and MASTER_GRID bounds must describe the '
+            f'same box: got {[(CX_LB, CX_UB), (CY_LB, CY_UB), (CZ_LB, CZ_UB)]} '
+            f"vs {MASTER_GRID['bounds']}")
 
     n_coll = COLLISION_PARAMS['n_coll']
     omega = COLLISION_PARAMS['omega']
@@ -59,34 +68,45 @@ def run_simulation():
     # The physical value would be: 1/gamma_omega * (1 / m_r)**(0.5 - omega).
     sigma_coeff_hat = 1.0
 
+    # Seed collide()'s RNG before any collision is drawn. numba holds its own
+    # random state, so this has to go through the njit seeder — see
+    # physics.collide.seed_collide. None = leave nondeterministic.
+    seed = COLLISION_PARAMS.get('seed')
+    if seed is not None:
+        seed_collide(seed)
+        print(f'collide RNG seeded with {seed} (reproducible run)')
+    else:
+        print('collide RNG unseeded (nondeterministic run)')
+
     MAX_DEPTH = AMR['max_depth']       # 0 = no splitting, 1 = one split etc.
     KL_THRESHOLD = AMR['KL_threshold']
     KL_ACCUM_THRESHOLD = AMR['KL_accum_threshold']
     MIN_LIFETIME         = AMR['min_lifetime']    # minimum steps before coarsening allowed
 
-    # Initial distribution function. Still have to uncomment the correct one.
-    K = 1 - 0.4 * np.exp(-0/6)
-    # f0 = 1 / (np.pi**1.5) * np.exp(-1 * (cx**2 + cy**2 + cz**2))
-    # print(np.trapezoid(np.trapezoid(np.trapezoid(-f0 * np.log(f0), cz_vec, axis=2), cy_vec, axis=1), cx_vec))
-    # f0  = 1 / (np.pi**1.5) * np.exp(-1 * ((cx - 3)**2 + cy**2 + cz**2))
-    
-    def f0(cx, cy, cz):
-        # return 0.5 * (3 / np.pi)**1.5 * (np.exp(-3.0 * (cx - 1)**2) + np.exp(-3.0 * (cx + 1)**2)) * np.exp(-3 * (cy**2 + cz**2))
-        return 1 / (2 * K * (np.pi * K)**1.5) * (5 * K - 3 + 2 * (1 - K) / K * (cx**2 + cy**2 + cz**2)) * np.exp(-(cx**2 + cy**2 + cz**2) / K)
-        # return 1 / (np.pi**1.5) * np.exp(-1 * ((cx - 0)**2 + cy**2 + cz**2))
+    # Initial distribution function — selected by name in config_0d, not by
+    # commenting lines in and out, so a run's IC is recoverable from its config
+    # and the pytest suite / validate_0d.py can instantiate the same one.
+    f0 = get_initial_condition(INITIAL_CONDITION, **INITIAL_CONDITION_PARAMS)
+    print(f'initial condition: {INITIAL_CONDITION} {INITIAL_CONDITION_PARAMS or ""}')
 
     # Initialize the shared master sample grid before any leaves are built.
     VelocityGroup.set_master_grid(MASTER_GRID)
 
-    # Create the root node of the AMR tree.
-    bounds_list = np.array([[-3, 3, -3, 3, -3, 3]])
-    root = VelocityGroup(bounds=np.array([[-3.0, 3.0], [-3.0, 3.0], [-3.0, 3.0]]), depth=0,
+    # Create the root node of the AMR tree. Bounds come from MASTER_GRID rather
+    # than a literal: the root box must coincide with the master sample grid's
+    # extent, or leaves near the edge get sample nodes the grid never defined.
+    root_bounds = np.array(MASTER_GRID['bounds'], dtype=float)
+    root = VelocityGroup(bounds=root_bounds, depth=0,
                          max_depth=MAX_DEPTH, split_axes=AMR['split_axes'],
                          split_mode=AMR.get('split_mode', 'binary'))
     
     print('Running AMR to get initial groups...\n')
-    # Choose between using custom groups or AMR to get initial groups.
-    # custom_groups(f0, cx, cy, cz, cx_vec, cy_vec, cz_vec, root, GROUP_PARAMS)
+    # The alternative to initial_refine was a hand-specified partition read
+    # from config_0d.GROUP_PARAMS (custom_groups). That helper no longer
+    # exists and nothing live reads config_0d.GROUP_PARAMS any more, so the
+    # only way to get a non-adaptive partition now is VelocityGroup.split /
+    # split_at directly -- which is what validate_0d.build_tree(force_levels=)
+    # does for the equilibrium case.
     initial_refine(root, f0, cx, cy, cz, cx_vec, cy_vec, cz_vec, KL_THRESHOLD, MAX_DEPTH+1)
 
     os.makedirs(DATA_DIR, exist_ok=True)
@@ -135,8 +155,7 @@ def run_simulation():
             offset += n
 
         if t % 10 == 0:
-            print('Time step: ', t)
-        print(n_groups)
+            print(f'Time step: {t}   groups: {n_groups}')
 
         # Run collision step.
         coll = collide(
@@ -171,14 +190,22 @@ def run_simulation():
             # Refit weights and update shadows.
             result = fit_maxent_weights(leaf.mu, leaf.xbounds, leaf.ybounds, leaf.zbounds, leaf.lam)
             if result is None:
-                # Fit failed — moments are geometrically inconsistent with
-                # the leaf box (e.g. mu[1]/mu[0] outside cx-bounds because
-                # asymmetric collisional gain/loss drifted the mean past
-                # the wall). Keep the previous w/lam/samples instead of
-                # marking is_empty, so the leaf's mass stays visible to
-                # the entropy/marginal sums. The stale fit is a bounded
-                # approximation; next step's mu update may restore
-                # feasibility.
+                if not mu_is_realizable(leaf.mu, leaf.n_threshold):
+                    # mu is outside the realizable set (starved tail leaf
+                    # driven to negative mass or negative T by MC noise on
+                    # the Euler update), so the fit can never succeed and
+                    # the failure is PERMANENT. Freezing the previous w here
+                    # leaves it counting mass mu no longer has, forever —
+                    # see mu_is_realizable for the ~1% reconstructed-energy
+                    # drift that caused. Mark empty instead: mu still carries
+                    # the mass, bounds_list still covers the box for collide,
+                    # and reactivate() picks the leaf back up if it refills.
+                    leaf.is_empty = True
+                    continue
+                # Feasible mu, Newton just didn't converge — e.g. the mean
+                # drifted near a wall. Transient: keep the previous w/lam so
+                # the mass stays visible to the entropy/marginal sums, and
+                # try again next step.
                 continue
 
             leaf.w, leaf.lam, leaf.x_s, leaf.y_s, leaf.z_s = result
@@ -226,7 +253,7 @@ def run_simulation():
         # like BKW relaxation, where the rate criterion alone would
         # prematurely coarsen and inflate the entropy display).
         rate_threshold = AMR['rate_coarsen_threshold']
-        entropy_threshold = AMR.get('entropy_coarsen_threshold', np.inf)
+        info_threshold = amr_info_loss_threshold(AMR)
         expected_children = 8 if AMR.get('split_mode', 'binary') == 'octree' else 2
         checked_parents = set()
         for leaf in list(root.get_leaves()):
@@ -254,8 +281,8 @@ def run_simulation():
             # mu still gets summed into the merged parent (mass conserved),
             # and the parent's larger box almost always fits cleanly.
             if all(c.rate_ema < rate_threshold for c in children):
-                dS = parent.coarsen_entropy_increase()
-                if dS > entropy_threshold:
+                dS = parent.coarsen_info_loss()
+                if dS > info_threshold:
                     # Structure veto: children captured non-Maxwellian
                     # detail that the parent box would lose. Wait.
                     continue

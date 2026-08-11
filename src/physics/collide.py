@@ -9,6 +9,20 @@ from numba import njit
 
 
 @njit
+def seed_collide(seed):
+    """Seed the RNG that collide() draws from, for reproducible runs.
+
+    MUST be called from inside an @njit function like this one: numba keeps
+    its OWN random state, entirely separate from numpy's. Calling
+    np.random.seed() from Python seeds numpy's global generator and has NO
+    effect on the np.random.* calls compiled into collide() — so a run
+    "seeded" that way is still nondeterministic. This is the only way to
+    make a 0-D or 1-D run reproducible.
+    """
+    np.random.seed(seed)
+
+
+@njit
 def collide(x_sample, y_sample, z_sample, weights, num_valid_samples, bounds_list, n_groups, n_coll,
             CX_LB, CX_UB, CY_LB, CY_UB, CZ_LB, CZ_UB, key_type, sigma_coeff_hat, omega, alpha):
 

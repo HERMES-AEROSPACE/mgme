@@ -2,12 +2,68 @@
 import numpy as np
 
 
+def residual_scale(U):
+    """Per-component scale for the moment residual g = sum(phi w) - U.
+
+    WHY THIS EXISTS. Both solvers used to test `||g|| < accept_floor` with an
+    ABSOLUTE accept_floor=1e-4. That silently assumes the moment scale is O(1),
+    which holds for a normalized 1-D shock cell and is wrong by six orders for
+    a 0-D octree corner leaf: a group with mu[0]~5e-6 was accepted with a
+    residual of 4.5e-5 -- NINE TIMES its entire mass -- returning success=True
+    while installing weights summing to 6% of the group's real mass. The
+    fallout showed up as the reconstruction's entropy DECLINING at steady
+    state (transported `mu` stayed exact to 1e-15; only the fitted `w` drifted).
+
+    A single `accept_floor * ||U||` would fix the low-mass end but not the
+    other one: for a fast group ||U|| is dominated by the energy component
+    (U4 ~ n u^2 >> U0), so bounding the NORM barely constrains the density
+    residual -- the shock-tail mismatches of 1.1e-2 (n) / 9.3e-2 (px) recorded
+    in SAMPLING_AND_FIT.md. Scaling each component by its own natural size
+    handles both ends at once.
+
+    c = sqrt(U4/U0) is the RMS speed: strictly positive whenever the group has
+    mass and energy, unlike |u| which is legitimately ~0 for a centred group
+    and would make the momentum scale collapse.
+
+    Returns None when U is NOT REALIZABLE — non-positive mass or energy. That
+    is not a rare edge case: MC noise in collide can transiently push a leaf
+    holding ~1e-7 of the mass to U[4] <= 0. Such a group has no valid Maxent
+    fit at all (a positive density cannot integrate to non-positive energy), so
+    callers must REJECT it rather than fall back to an absolute bound — which
+    would reinstate exactly the old behaviour on the worst-conditioned groups.
+    """
+    n = U[0]
+    e = U[4]
+    if not (n > 0.0) or not (e > 0.0) or not np.all(np.isfinite(U)):
+        return None
+    c = np.sqrt(e / n)
+    return np.array([n, n*c, n*c, n*c, e])
+
+
+def _scaled_residual(g, scale):
+    """max_j |g_j| / scale_j; +inf when U is unrealizable so nothing accepts."""
+    if scale is None:
+        return np.inf
+    return float(np.max(np.abs(g) / scale))
+
+
 def solve_group_newton(x_s, y_s, z_s, U, lam, max_iter=50, tol=1e-10,
                        accept_floor=1e-4):
     """
     Solve max-entropy weights directly via Newton iterations on dual.
 
     Dual problem: find lambda s.t. sum_i phi_i * exp(lam . phi_i) = U.
+
+    `tol` and `accept_floor` are RELATIVE: both are applied to
+    max_j |g_j| / residual_scale(U)_j, so a group is held to the same
+    accuracy whatever its mass or mean speed. See residual_scale for why an
+    absolute bound was a bug rather than a tuning choice.
+
+    The backtracking line search below still uses the plain ||g|| as its merit
+    function -- that is only a descent test on a convex dual, and it is fine
+    for it to disagree with the acceptance test. When it does, we return
+    success=False and the caller keeps its previous fit, which is the safe
+    direction; the old code instead accepted silently.
 
     np.errstate suppresses overflow warnings that fire when a Newton
     step lands at an extreme lam (exp argument > 709). The convergence
@@ -17,6 +73,7 @@ def solve_group_newton(x_s, y_s, z_s, U, lam, max_iter=50, tol=1e-10,
     the leaf alive without poisoning subsequent steps.
     """
     n = x_s.shape[0]
+    scale = residual_scale(U)
 
     phi = np.empty((5, n))
     phi[0] = np.ones(n)
@@ -44,7 +101,7 @@ def solve_group_newton(x_s, y_s, z_s, U, lam, max_iter=50, tol=1e-10,
         g_norm = np.linalg.norm(g)
 
         for iteration in range(max_iter):
-            if g_norm < tol:
+            if _scaled_residual(g, scale) < tol:
                 converged = True
                 break
 
@@ -85,16 +142,18 @@ def solve_group_newton(x_s, y_s, z_s, U, lam, max_iter=50, tol=1e-10,
                 # singular) or we're at a discrete-sample-induced floor of
                 # the gradient norm. Accept the fit if the residual is
                 # already small enough for moment closure; bail otherwise.
-                if g_norm < accept_floor:
+                if _scaled_residual(g, scale) < accept_floor:
                     return w, lam, True, g
                 return w, lam, False, g
 
     # Loop exited via tol (converged) or via max_iter without convergence.
-    # When max_iter is hit, the absolute gradient is sometimes stuck at
-    # 1e-7..1e-4 on noisy small-mass cells — well below moment scale and
-    # adequate for closure. Accept those instead of forcing the caller to
-    # discard a usable fit.
-    if not converged and g_norm < accept_floor:
+    # When max_iter is hit, the gradient is sometimes stuck at a
+    # discrete-sample-induced floor on noisy cells — still small RELATIVE to
+    # the group's own moments and adequate for closure. Accept those instead
+    # of forcing the caller to discard a usable fit. (Relative is the whole
+    # point: as an absolute test this branch was what let low-mass groups
+    # through with residuals many times their own mass.)
+    if not converged and _scaled_residual(g, scale) < accept_floor:
         converged = True
 
     return w, lam, converged, g
@@ -206,9 +265,17 @@ def solve_group_newton_analytic(U, lam, bounds, max_iter=50, tol=1e-10,
     """Maxent dual Newton matching the CONTINUOUS erf moments to U over the
     group box `bounds`. Returns (lam, success, residual). No sample-grid
     dependence: the converged lam reproduces Integral phi exp(lam.phi) dv = U,
-    so calc_flux_analytical is exactly consistent and transport conserves."""
+    so calc_flux_analytical is exactly consistent and transport conserves.
+
+    `tol` and `accept_floor` are RELATIVE here too (see residual_scale). This
+    is the shock's LIVE path -- SIMULATION_PARAMS['analytic_fit'] defaults to
+    True -- so leaving it on an absolute bound would have left 1-D untouched by
+    the fix. Its exposure is the opposite end from 0-D's: for a fast group ||U||
+    is energy-dominated, so an absolute norm bound is loose on the DENSITY
+    component specifically."""
     import math
     lam = lam.copy()
+    scale = residual_scale(U)
     if lam[4] >= 0.0 or not np.all(np.isfinite(lam)):
         lam = _maxwellian_seed(U, bounds)
     else:
@@ -231,12 +298,13 @@ def solve_group_newton_analytic(U, lam, bounds, max_iter=50, tol=1e-10,
         for _ in range(max_iter):
             if not np.all(np.isfinite(g)):
                 return lam, False, g
-            if g_norm < tol:
+            if _scaled_residual(g, scale) < tol:
                 return lam, True, g
             try:
                 delta = np.linalg.solve(H, g)
             except np.linalg.LinAlgError:
-                return lam, (g_norm < accept_floor), g
+                return lam, (_scaled_residual(g, scale)
+                             < accept_floor), g
             step = 1.0
             accepted = False
             for _ in range(40):
@@ -254,5 +322,7 @@ def solve_group_newton_analytic(U, lam, bounds, max_iter=50, tol=1e-10,
                             break
                 step *= 0.5
             if not accepted:
-                return lam, (g_norm < accept_floor), g
-        return lam, (g_norm < tol or g_norm < accept_floor), g
+                return lam, (_scaled_residual(g, scale)
+                             < accept_floor), g
+        rel = _scaled_residual(g, scale)
+        return lam, (rel < tol or rel < accept_floor), g

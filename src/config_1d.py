@@ -153,7 +153,11 @@ AMR = {
     'rate_coarsen_threshold':   0,
     'rate_split_threshold':     0.001,
     'rate_ema_gamma':           0.9,
-    'entropy_coarsen_threshold': 0.005,
+    # Nats PER PARTICLE (unit changed 2026-07-30; the retired
+    # `entropy_coarsen_threshold` was absolute — see config_0d and AMR.md).
+    # Inert here while rate_coarsen_threshold is 0, but kept in sync so
+    # re-enabling coarsening does not resurrect the old unit.
+    'info_loss_coarsen_threshold': 2e-4,
     'min_lifetime':             3,
     'max_depth':                3,
     'split_mode':               'binary',
@@ -164,7 +168,7 @@ AMR = {
 
 # Master sample grid for the AMR signal machinery (NOT for collide samples).
 # VelocityGroup.set_master_grid populates the per-leaf weights used by
-# accumulate_kl, update_shadows, and coarsen_entropy_increase. The shock's
+# accumulate_kl, update_shadows, and coarsen_info_loss. The shock's
 # collide+flux samples are still built per-cell by generate_regular_samples
 # on its own 31^3 clipped grid.
 MASTER_GRID = {

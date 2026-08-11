@@ -10,8 +10,6 @@ from ..physics.collide import collide
 import math
 
 
-_BOUND_EPS = 1e-10  # matches the old fit_maxent_weights barely-interior offset
-
 def _split_samples(node, dim):
     """
     Return (left_mask, right_mask, mid) for the requested axis.
@@ -60,28 +58,62 @@ def _split_octants(node):
                 out.append((mask_x & mask_y & mask_z, [xb, yb, zb]))
     return out
 
-def _axis_grid_for_leaf(G_master, lo, hi):
-    """
-    Per-leaf 1-D sample grid: master-grid points strictly inside (lo, hi),
-    plus a leaf-specific boundary point at each end (lo+eps, hi-eps).
+def amr_info_loss_threshold(amr_cfg):
+    """Read the per-particle coarsen veto threshold out of an AMR config.
 
-    The boundary points restore full compact support of the leaf so the
-    Newton solve sees samples reaching the leaf walls. Adjacent siblings
-    pick up boundary points at mid+eps and mid-eps respectively, so they
-    are disjoint by 2*eps — collide() never sees coincident samples.
+    Fails loudly on the retired key. `entropy_coarsen_threshold` held an
+    ABSOLUTE entropy increase in nats; `info_loss_coarsen_threshold` holds a
+    PER-PARTICLE one, and the two differ by the group's mass. Silently
+    accepting the old key would reinterpret an existing number under a new unit
+    -- for a group holding 1e-3 of the mass that is a factor-1000 change in
+    strictness, in the direction of never coarsening. Better to stop.
     """
-    interior = G_master[(G_master > lo + _BOUND_EPS) & (G_master < hi - _BOUND_EPS)]
-    return np.concatenate(([lo + _BOUND_EPS], interior, [hi - _BOUND_EPS]))
+    if 'entropy_coarsen_threshold' in amr_cfg:
+        raise KeyError(
+            "AMR['entropy_coarsen_threshold'] has been replaced by "
+            "AMR['info_loss_coarsen_threshold'], which is PER PARTICLE "
+            "(nats/particle) rather than an absolute entropy increase. The "
+            "values are not interchangeable — see AMR.md and "
+            "VelocityGroup.coarsen_info_loss.")
+    return amr_cfg.get('info_loss_coarsen_threshold', np.inf)
+
+
+def _axis_grid_for_leaf(dx, lo, hi):
+    """
+    Per-leaf 1-D sample grid: strictly-interior MIDPOINT quadrature nodes
+    spanning (lo, hi) at master-grid density dx. n = round((hi-lo)/dx) cells
+    (>=1), nodes at the cell centres lo + h*(k+0.5), h = (hi-lo)/n.
+
+    Midpoints, NOT endpoint-inclusive nodes: the maxent weights are summed
+    equal-weight, so nodes carrying full weight AT the leaf walls make it a
+    rectangle rule (O(1/n)). A truncated Maxwellian does not vanish at an
+    interior split wall, so that rule biases the second moment -> spurious
+    tau_xx (a normal-stress anisotropy) whenever a leaf is split along an
+    axis. Midpoints make it a midpoint rule (O(1/n^2)); at production dx the
+    tau_xx bias drops ~30x. See project_0d_tauxx_quadrature and the twin fix
+    in physics.grid.midpoints / shock_helper.
+
+    Strictly interior (k in [0, n-1] never reaches lo or hi) also means no
+    node can land on a shared sibling wall, so collide.find_group's
+    closed-closed first-match never mis-routes a wall sample, and adjacent
+    siblings' grids are disjoint for free -- the old lo+eps/hi-eps boundary
+    points existed only to buy those two properties, and midpoints give them
+    without the quadrature cost.
+    """
+    n = max(int(round((hi - lo) / dx)), 1)
+    h = (hi - lo) / n
+    return lo + h * (np.arange(n) + 0.5)
 
 
 class VelocityGroup:
     # Master sample grid — shared across all leaves. Set once via
     # set_master_grid(MASTER_GRID) before any VelocityGroup is created.
-    # Built strictly interior to the global bounds; per-leaf slices add
-    # leaf-local boundary points (see _axis_grid_for_leaf).
-    _gx_master = None
-    _gy_master = None
-    _gz_master = None
+    # Per-leaf grids are strictly-interior midpoint nodes at these spacings
+    # (see _axis_grid_for_leaf). Only the spacings are stored; _dx_master
+    # None also backs the "master grid configured?" guard.
+    _dx_master = None
+    _dy_master = None
+    _dz_master = None
     min_points_per_axis = None
 
     # AMR config knobs read at runtime by update_rate / accumulate_kl /
@@ -95,14 +127,11 @@ class VelocityGroup:
 
     @classmethod
     def set_master_grid(cls, master_grid_cfg):
-        def _build_axis(lo, hi, dx):
-            n = max(int(np.floor((hi - lo) / dx)) - 1, 0)
-            return lo + dx * (np.arange(n) + 1)
-        (xb, yb, zb) = master_grid_cfg['bounds']
+        # Per-leaf grids are strictly-interior midpoint nodes generated on
+        # demand from these spacings (see _axis_grid_for_leaf), so only the
+        # spacings are stored -- no global node array is materialized.
         (dx, dy, dz) = master_grid_cfg['spacing']
-        cls._gx_master = _build_axis(xb[0], xb[1], dx)
-        cls._gy_master = _build_axis(yb[0], yb[1], dy)
-        cls._gz_master = _build_axis(zb[0], zb[1], dz)
+        cls._dx_master, cls._dy_master, cls._dz_master = dx, dy, dz
         cls.min_points_per_axis = master_grid_cfg['min_points_per_axis']
 
     def __init__(self, bounds, depth=0, max_depth=1, created_at=0,
@@ -171,24 +200,24 @@ class VelocityGroup:
 
     def has_split_density(self, dim):
         """
-        True iff both halves of a split along `dim` would have at least
-        min_points_per_axis INTERIOR master-grid points along that axis
-        (boundary-aug points at lo+eps/hi-eps don't count).
+        True iff both halves of a split along `dim` would each get at least
+        min_points_per_axis midpoint sample nodes along that axis.
 
-        Interior-only is the right gate: when a child has only boundary-
-        aug points on an axis, the Maxent fit is degenerate (2 points
-        carrying 2 axis-related moments) and leaf_entropy underestimates
-        the true Maxent entropy by a lot.
+        Counts nodes exactly as _axis_grid_for_leaf would generate them for
+        each child (n = round(child_width / dx)), so the gate matches the
+        fit grid. A child with too few nodes gives a degenerate Maxent fit
+        (points carrying more moments than they can resolve) and makes
+        leaf_entropy underestimate the true Maxent entropy.
         """
         if VelocityGroup.min_points_per_axis is None:
             return True  # gate disabled when master grid not configured
-        G_master = (VelocityGroup._gx_master,
-                    VelocityGroup._gy_master,
-                    VelocityGroup._gz_master)[dim]
+        dx = (VelocityGroup._dx_master,
+              VelocityGroup._dy_master,
+              VelocityGroup._dz_master)[dim]
         lo, hi = (self.xbounds, self.ybounds, self.zbounds)[dim]
         mid = (lo + hi) / 2.0
-        n_left  = int(np.sum((G_master > lo + _BOUND_EPS) & (G_master < mid - _BOUND_EPS)))
-        n_right = int(np.sum((G_master > mid + _BOUND_EPS) & (G_master < hi - _BOUND_EPS)))
+        n_left  = max(int(round((mid - lo) / dx)), 1)
+        n_right = max(int(round((hi - mid) / dx)), 1)
         return (n_left  >= VelocityGroup.min_points_per_axis and
                 n_right >= VelocityGroup.min_points_per_axis)
 
@@ -464,10 +493,9 @@ class VelocityGroup:
 
         self.kl_accum += kl
 
-    def coarsen_entropy_increase(self):
+    def coarsen_info_loss(self):
         """
-        Speculatively compute the Maxent entropy increase that would
-        result from merging children into self.
+        Information lost, PER PARTICLE, by merging this node's children into it.
 
         Continuous-Maxent entropy on a leaf:
             S = -lam . mu + mu[0] * log(V_leaf / N_samples)
@@ -476,16 +504,57 @@ class VelocityGroup:
         DISCRETE dual (where w_i approx f(v_i)*dv), so log(dv) =
         log(V/N) is the missing offset to recover continuous entropy.
 
-        Returns S_parent - sum(S_child) (>= 0 by Maxent's partition-
-        monotonicity), or +inf if the parent fit fails. Used as a
-        structure-based veto on coarsening: if children captured
-        non-Maxwellian structure the parent's bigger box can't, this
-        will be large.
+        `S_parent - sum(S_child)` is not merely "an entropy increase": it is
+        EXACTLY KL(f_children || f_parent). Both reconstructions carry the same
+        total moments, so Int f_C ln f_P = lam_P . merged_mu = -S_P, giving
+        KL = -S_C + S_P. So this is the information the merge would destroy.
+
+        THIS FORM CARRIES A RESOLUTION-DEPENDENT BIAS (measured 2026-07-31).
+        On a family that is EXACTLY mergeable -- 8 children carrying the exact
+        truncated-Maxwellian moments of one Maxwellian, so the true KL is 0 --
+        it returns, by child nodes/axis: 4 -> 9.2e-3, 8 -> 5.0e-4,
+        15 -> 3.3e-5, 30 -> 2.0e-6 nats/particle. At production settings
+        (depth 4, spacing 0.05 -> 8 nodes/axis) that 5.0e-4 is 2.5x the 2e-4
+        veto threshold, so families get refused a merge on the estimator's own
+        error. The bias is in the FITS, not this formula: lam_c is fit to
+        discrete sums on the child subgrids and lam_P to discrete sums on the
+        parent's coarser grid, so the two recover slightly different lam for
+        the same density and KL ~ (delta lam)^2 ~ h^4.
+
+        Three replacements were measured and are WORSE or equivalent -- do not
+        re-try them (see AMR_CRITERION_DESIGN.md):
+          * continuous (analytic erf) moments instead of the stored sums:
+            2.9x WORSE, because sum_c mu_c^cont no longer equals the merged_mu
+            lam_P was fit to;
+          * evaluating the parent at the children's node density: worse, and
+            drives the KL NEGATIVE (-3.1e-4 on a 3.0-wide parent);
+          * an explicit common-grid KL, sum p ln(p/q) at the child nodes:
+            reproduces this formula to 4 digits, i.e. this IS that estimator.
+
+                WHY PER PARTICLE. That KL is UNNORMALIZED -- it scales with the group's
+        mass -- and it used to be compared against an absolute threshold in
+        nats. A group holding 1e-3 of the mass therefore produced a ~1e-3-scale
+        dS no matter how much structure it held, so the veto could never fire
+        for small groups and the tree eroded from the fine end (a 176-group BKW
+        run decayed to 57). Dividing by the merged mass gives per-particle nats,
+        which is scale-free and comparable across groups. Same bug class as the
+        absolute accept_floor in physics.maxent -- see residual_scale there.
+
+        Returns >= 0 by Maxent's partition-monotonicity, or +inf if the parent
+        fit fails (an unfittable parent must never be merged into).
+
+        NOTE this measures loss against the CURRENT children's surrogate, so an
+        already-too-coarse partition understates it and can license its own
+        further coarsening. Known limitation -- see AMR.md.
         """
         if not self.children:
             return 0.0
 
         merged_mu = sum(c.mu for c in self.children)
+        merged_n = float(merged_mu[0])
+        if not (merged_n > 0.0):
+            # No mass to lose information about; merging is free.
+            return 0.0
         result = fit_maxent_weights(
             merged_mu, self.xbounds, self.ybounds, self.zbounds, np.zeros(5))
         if result is None:
@@ -500,7 +569,28 @@ class VelocityGroup:
 
         S_children = 0.0
         for c in self.children:
-            if c.is_empty or c.lam is None or c.mu is None or c.x_s is None:
+            if c.mu is None:
+                continue
+            if c.is_empty or c.lam is None or c.x_s is None:
+                # No valid fit, so no claim about this child's SHAPE. Score its
+                # mass under the parent's reconstruction instead -- parent lam
+                # AND parent dv, which is what makes the terms telescope, so
+                # the child contributes exactly zero KL. Asserting "no
+                # information here" is the honest reading of an unknown shape.
+                #
+                # Dropping the child from the sum instead (what this used to
+                # do) is NOT neutral: the parent side still counts its mass via
+                # merged_mu, so its entropy went missing from S_children only,
+                # inflating the loss. Measured on a 4096-leaf BKW tree, that
+                # overstated the loss on affected families by 6x (median 9.8e-1
+                # vs 1.6e-1 nats/particle) and vetoed merges that should have
+                # gone through.
+                #
+                # NB pairing matters: parent lam with the CHILD's dv would
+                # manufacture merged_n*[ln(dv_P) - ln(dv_c)] of loss out of
+                # pure geometry (~0.19 nats/particle at depth 4, spacing 0.05).
+                S_children += (-float(parent_lam @ c.mu)
+                               + float(c.mu[0]) * np.log(V_parent / N_parent))
                 continue
             V_c = ((c.xbounds[1] - c.xbounds[0])
                    * (c.ybounds[1] - c.ybounds[0])
@@ -509,7 +599,7 @@ class VelocityGroup:
             S_children += (-float(c.lam @ c.mu)
                            + float(c.mu[0]) * np.log(V_c / N_c))
 
-        return S_parent - S_children
+        return (S_parent - S_children) / merged_n
 
     def merge_children(self, current_t=0):
         expected_n = 8 if self.split_mode == 'octree' else 2
@@ -556,22 +646,49 @@ class VelocityGroup:
         self.created_at = current_t
         self.kl_accum  = 0.0                 # fresh start, don't trigger immediate re-split
 
+def mu_is_realizable(mu, n_threshold):
+    """Could ANY truncated Maxwellian match these moments?
+
+    A maxent fit needs positive mass and positive temperature. Below
+    n_threshold the leaf is starved; with n <= 0 or T <= 0 the moment vector
+    is outside the realizable set entirely, so no fit will EVER succeed and
+    the failure is permanent rather than transient.
+
+    That distinction is what callers need on a failed fit. Keeping the
+    previous w/lam frozen (the old blanket fallback) is only defensible while
+    feasibility can come back. It cannot come back here: in the fixed-partition
+    BKW test 735 of 4096 leaves had failed by t=4 and 1016 by t=9, never
+    recovering -- 20% with negative mass, 47% with negative temperature, all
+    of them far-corner boxes at |v| ~ 3.2 holding ~2.6e-7 of mass each. Their
+    frozen weights kept counting mass that mu had already lost, and because
+    the frozen mass sits at high |v| it inflated the RECONSTRUCTED energy by
+    ~1% by t=18 (sum(mu) itself stays conserved to 1e-15). That is what made
+    the BKW entropy curve climb past its own equilibrium after t~7.5.
+    """
+    n = mu[0]
+    if not np.isfinite(n) or n < n_threshold:
+        return False
+    u2 = (mu[1]**2 + mu[2]**2 + mu[3]**2) / (n * n)
+    T = 2.0 * (mu[4] / n - u2) / 3.0
+    return bool(np.isfinite(T) and T > 0.0)
+
+
 def fit_maxent_weights(mu, xbounds, ybounds, zbounds, lam0):
     """
     Fit max-entropy weights on the per-leaf sample grid.
 
-    Sample grid = master grid points strictly inside leaf bounds,
-    plus (lo+eps, hi-eps) boundary points on each axis. See
-    _axis_grid_for_leaf for the rationale.
+    Sample grid = strictly-interior midpoint nodes spanning the leaf bounds
+    at master-grid density, per axis. See _axis_grid_for_leaf for why
+    midpoints (not endpoint-inclusive nodes) and the tau_xx-bias rationale.
     """
-    if VelocityGroup._gx_master is None:
+    if VelocityGroup._dx_master is None:
         raise RuntimeError(
             "Master grid not initialized. Call VelocityGroup.set_master_grid"
             " before constructing or fitting any VelocityGroup.")
 
-    gx = _axis_grid_for_leaf(VelocityGroup._gx_master, xbounds[0], xbounds[1])
-    gy = _axis_grid_for_leaf(VelocityGroup._gy_master, ybounds[0], ybounds[1])
-    gz = _axis_grid_for_leaf(VelocityGroup._gz_master, zbounds[0], zbounds[1])
+    gx = _axis_grid_for_leaf(VelocityGroup._dx_master, xbounds[0], xbounds[1])
+    gy = _axis_grid_for_leaf(VelocityGroup._dy_master, ybounds[0], ybounds[1])
+    gz = _axis_grid_for_leaf(VelocityGroup._dz_master, zbounds[0], zbounds[1])
 
     GX, GY, GZ = np.meshgrid(gx, gy, gz, indexing='ij')
     x_slice = GX.ravel()
@@ -654,8 +771,28 @@ def initial_refine(root, f0, cx, cy, cz, cx_vec, cy_vec, cz_vec, KL_threshold, m
 
             mu = calc_moment(f_slice, ccx, ccy, ccz, v0, v1, v2)
             leaf.mu = mu
-            leaf.w, leaf.lam, leaf.x_s, leaf.y_s, leaf.z_s = fit_maxent_weights(
+            fit = fit_maxent_weights(
                 mu, leaf.xbounds, leaf.ybounds, leaf.zbounds, leaf.lam)
+            if fit is None:
+                # Unfittable at this leaf: either mu is unrealizable, or the
+                # box holds so little of f0 that the Maxent dual has no usable
+                # solution on this sample grid. Mark it empty and move on --
+                # the mass is still carried in mu, and reactivate() picks the
+                # leaf back up if collisions later refill it.
+                #
+                # This used to unpack None and crash. It never fired while
+                # accept_floor was an ABSOLUTE bound, because virtually every
+                # fit was "accepted" however wrong it was; making acceptance
+                # relative (physics.maxent.residual_scale) turned a silent
+                # bad fit into an honest failure and exposed the missing
+                # branch. Seen on a full depth-4 octree at fine master-grid
+                # spacing, where the outermost boxes hold ~0 of f0.
+                leaf.is_empty = True
+                if leaf.w is not None:
+                    leaf.update_shadows()   # only if a prior fit left samples
+                continue
+            leaf.w, leaf.lam, leaf.x_s, leaf.y_s, leaf.z_s = fit
+            leaf.is_empty = False
 
             # Parent f0-vs-Maxent KL — the split trigger.
             dv_parent = ((xb[1]-xb[0])*(yb[1]-yb[0])*(zb[1]-zb[0])) / (n_fine - 1)**3

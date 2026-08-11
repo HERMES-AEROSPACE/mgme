@@ -13,6 +13,7 @@ leaf.mu = U[:, g, :].sum(axis=0) at the top of every step.
 import numpy as np
 
 from ..physics.grid import clipped_sample_window, sample_nodes
+from .group import amr_info_loss_threshold
 
 
 def bounds_list_from_leaves(leaves):
@@ -229,7 +230,7 @@ def apply_coarsens(root, U, lam_cache, AMR_cfg, t):
 
     expected_n        = 8 if AMR_cfg.get('split_mode', 'binary') == 'octree' else 2
     rate_threshold    = AMR_cfg['rate_coarsen_threshold']
-    entropy_threshold = AMR_cfg.get('entropy_coarsen_threshold', np.inf)
+    info_threshold    = amr_info_loss_threshold(AMR_cfg)
 
     merges = []
     checked = set()
@@ -251,8 +252,8 @@ def apply_coarsens(root, U, lam_cache, AMR_cfg, t):
         if not all(c.rate_ema < rate_threshold for c in children):
             continue
 
-        dS = parent.coarsen_entropy_increase()
-        if dS > entropy_threshold:
+        dS = parent.coarsen_info_loss()
+        if dS > info_threshold:
             continue
 
         rates_str = ', '.join(f'{c.rate_ema:.4f}' for c in children)
