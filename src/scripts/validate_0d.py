@@ -316,6 +316,22 @@ def relax(root, n_t, dt=None, n_coll=None, seed=0, record=None, coarsen=False):
             res = fit_maxent_weights(leaf.mu, leaf.xbounds, leaf.ybounds,
                                      leaf.zbounds, leaf.lam)
             if res is None:
+                # Retry COLD before giving up. The warm start is the leaf's own
+                # lam, which is usually the best guess and usually converges
+                # faster -- but when the leaf's moments have moved a long way
+                # (a merge, or a big collision deposit) it can sit far from the
+                # new optimum and Newton fails from there while zeros converge
+                # fine. merge_children already warm-starts from zeros for this
+                # exact reason; this is the same hazard on the per-step refit.
+                # Left unretried it is not a transient: the stale lam is also
+                # the next step's warm start, so the leaf can stay stuck
+                # indefinitely, and reconstruct() keeps summing a shape that no
+                # longer matches its mu. One such leaf holding 1.7e-4 of the
+                # mass put the reconstructed energy 8e-4 below the (exactly
+                # conserved) sum(mu) on a 127-leaf bimodal run.
+                res = fit_maxent_weights(leaf.mu, leaf.xbounds, leaf.ybounds,
+                                         leaf.zbounds, np.zeros(5))
+            if res is None:
                 n_fit_failures += 1
                 # Same split as the driver: unrealizable mu -> empty (the
                 # failure is permanent, and a frozen w would keep counting

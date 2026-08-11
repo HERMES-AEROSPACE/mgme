@@ -190,6 +190,18 @@ def run_simulation():
             # Refit weights and update shadows.
             result = fit_maxent_weights(leaf.mu, leaf.xbounds, leaf.ybounds, leaf.zbounds, leaf.lam)
             if result is None:
+                # Retry COLD before treating this as a failure. The warm start
+                # is the leaf's own lam, which is normally the best guess, but
+                # after a large move in the leaf's moments it can sit far from
+                # the new optimum and Newton diverges from there while zeros
+                # converge. merge_children warm-starts from zeros for exactly
+                # this reason. Not retrying makes it self-sustaining, since the
+                # stale lam is also next step's warm start — one leaf stuck
+                # that way (mass 1.7e-4) put the reconstructed energy 8e-4
+                # below the exactly-conserved sum(mu).
+                result = fit_maxent_weights(leaf.mu, leaf.xbounds, leaf.ybounds,
+                                            leaf.zbounds, np.zeros(5))
+            if result is None:
                 if not mu_is_realizable(leaf.mu, leaf.n_threshold):
                     # mu is outside the realizable set (starved tail leaf
                     # driven to negative mass or negative T by MC noise on
