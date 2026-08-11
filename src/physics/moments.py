@@ -145,3 +145,4 @@ def invert(mu, initial_guess, group_bounds):
 
     A = mu[0] / denom
     return A, b, wx, wy, wz
+

@@ -1,6 +1,6 @@
 import numpy as np
 from ..banner import print_banner
-from ..shock_helper import ic, ic_analytic, KT_central2, generate_regular_samples
+from ..shock_helper import ic, ic_analytic, KT_central2, KT_central2_v2, generate_regular_samples
 from ..shock_helper import calc_flux_analytical, calc_flux_int
 from ..shock_helper import cell_stress_heatflux
 from ..physics.grid import calculate_velocity_grid
@@ -476,9 +476,13 @@ def run_simulation():
             tau_hist[i] = tau
             q_hist[i]   = q
 
-        # 5. Transport on the same new partition.
-        k1_f = KT_central2(U, F1, numXj, num_groups, dt, dx, bounds_list, theta,
-                           aplus_uniform, aplus_scale)
+        # 5. Transport on the same new partition. KT_central2_v2 is the
+        #    interface-loop form (behavior-identical to KT_central2 to ~1e-13,
+        #    pinned by tests/test_kt_interface_equiv.py); it isolates the single
+        #    interface flux so the spatially-adaptive partition work can splice
+        #    overlay-remapped face states at a mismatched-partition seam.
+        k1_f = KT_central2_v2(U, F1, numXj, num_groups, dt, dx, bounds_list, theta,
+                              aplus_uniform, aplus_scale)
 
         U += (k1_f + k1_c) * dt
 

@@ -419,6 +419,80 @@ def KT_central2(U_list, F_list, numXj, n_groups, dt, dx, group_bounds, theta,
 
     return k
 
+
+def interface_H(uL, uR, fL, fR, a_plus):
+    """KT/Rusanov flux at ONE interface from its reconstructed face states.
+
+    uL, uR : reconstructed conserved states on the left/right side of the
+             interface (any broadcastable shape ending in the 5 moments).
+    fL, fR : the corresponding fluxes.
+    a_plus : local KT dissipation speed (scalar or broadcastable).
+
+    H = (fL + fR)/2 - (a_plus/2)(uR - uL). The flux is SINGLE-VALUED at the
+    interface, so scattering -H/dx to the left cell and +H/dx to the right
+    cell telescopes exactly (Σ_cells k·dx = H_inlet - H_outlet). This is the
+    reusable primitive M2 will call with overlay-remapped face states at a
+    mismatched-partition seam.
+    """
+    return 0.5 * (fL + fR) - 0.5 * a_plus * (uR - uL)
+
+
+def KT_central2_v2(U_list, F_list, numXj, n_groups, dt, dx, group_bounds, theta,
+                   uniform_a_plus, a_plus_scale):
+    """Interface-loop form of KT_central2 -- behavior-identical to ~1e-13.
+
+    Computes each interface flux ONCE and scatters -/+ H/dx to its two
+    neighbour cells (single-valued => exact telescoping), instead of the
+    per-cell H_plus/H_minus differencing in KT_central2. Same numerics:
+      - interior interfaces (left-cell L in [1, numXj-3]): theta-minmod slopes,
+      - inlet (L=0) and outlet (L=numXj-2): 1st-order (constant) reconstruction,
+      - ghost/BC cells 0 and numXj-1 keep k=0 (the BC overwrites them).
+    Dissipation a_plus follows uniform_a_plus / a_plus_scale exactly as in
+    KT_central2. This is the M0 scaffold: it isolates the single-interface
+    flux (interface_H) so M2 can swap in overlay-remapped face states at a
+    mismatched-partition seam without touching the matched-partition path.
+    """
+    k = np.zeros((numXj, n_groups, 5))
+
+    a_glob = float(np.max(np.abs(group_bounds[:, 0:2])))
+
+    # Interior interfaces indexed by their left-cell L (interface L+1/2).
+    L = np.arange(1, numXj - 2)          # 1 .. numXj-3
+
+    for i in range(0, n_groups):
+        if uniform_a_plus:
+            a_plus = a_plus_scale * a_glob
+        else:
+            a_plus = a_plus_scale * max(abs(group_bounds[i, 0]), abs(group_bounds[i, 1]))
+
+        Ui = U_list[:, i]
+        Fi = F_list[:, i]
+
+        # --- interior interfaces (2nd-order minmod reconstruction) ----------
+        uL = Ui[L]   + dx/2 * minmod3(theta*(Ui[L]-Ui[L-1])/dx,   (Ui[L+1]-Ui[L-1])/(2*dx), theta*(Ui[L+1]-Ui[L])/dx)
+        uR = Ui[L+1] - dx/2 * minmod3(theta*(Ui[L+1]-Ui[L])/dx,   (Ui[L+2]-Ui[L])/(2*dx),   theta*(Ui[L+2]-Ui[L+1])/dx)
+        fL = Fi[L]   + dx/2 * minmod3(theta*(Fi[L]-Fi[L-1])/dx,   (Fi[L+1]-Fi[L-1])/(2*dx), theta*(Fi[L+1]-Fi[L])/dx)
+        fR = Fi[L+1] - dx/2 * minmod3(theta*(Fi[L+1]-Fi[L])/dx,   (Fi[L+2]-Fi[L])/(2*dx),   theta*(Fi[L+2]-Fi[L+1])/dx)
+        H_int = interface_H(uL, uR, fL, fR, a_plus)
+
+        k[L,   i] -= H_int / dx          # flux leaves each left cell
+        k[L+1, i] += H_int / dx          # flux enters each right cell
+
+        # --- inlet interface L=0 (1st order) --------------------------------
+        H_in = interface_H(Ui[0], Ui[1], Fi[0], Fi[1], a_plus)
+        k[0, i] -= H_in / dx             # zeroed below (ghost cell)
+        k[1, i] += H_in / dx
+
+        # --- outlet interface L=numXj-2 (1st order) -------------------------
+        H_out = interface_H(Ui[-2], Ui[-1], Fi[-2], Fi[-1], a_plus)
+        k[-2, i] -= H_out / dx
+        k[-1, i] += H_out / dx           # zeroed below (ghost cell)
+
+    # Ghost/BC cells carry no transport update (BC sets them each step).
+    k[0]  = 0.0
+    k[-1] = 0.0
+    return k
+
 def solve_group_cvxpy(x_sample, y_sample, z_sample, U_i, flux_limit=10.0):
     # Fallback to CVXPY for ill-conditioned cases
     try:
