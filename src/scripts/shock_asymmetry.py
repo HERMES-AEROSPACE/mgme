@@ -46,33 +46,10 @@ from . import compare_dsmc as C
 
 _trap = getattr(np, 'trapezoid', np.trapz)   # np>=2 renamed trapz->trapezoid
 
-# ---- shared paper style (matches plot_fluxes_multi.py / plot_profiles_grid.py)
-# Sizes are in FIGURE points and scale off the panel width, so the on-page size
-# stays put after \includegraphics shrinks the figure. Keep these in sync with
-# the other two scripts if you retune them there.
-PANEL_W = 7.0                 # inches
-FS = 3.6 * PANEL_W            # base font size
-LW = FS / 10.0                # curve line width
-MS = FS * 3.0                 # scatter marker area
-
-STYLE = {
-    'font.family': 'serif',
-    'mathtext.fontset': 'cm',
-    'font.size':         FS,
-    'axes.labelsize':    FS * 1.35,
-    'xtick.labelsize':   FS * 0.85,
-    'ytick.labelsize':   FS * 0.85,
-    'legend.fontsize':   FS,
-    'axes.linewidth':    FS / 18.0,
-    'xtick.major.width': FS / 18.0,
-    'ytick.major.width': FS / 18.0,
-    'xtick.major.size':  FS / 3.0,
-    'ytick.major.size':  FS / 3.0,
-    'xtick.minor.size':  FS / 6.0,
-    'ytick.minor.size':  FS / 6.0,
-    'xtick.minor.width': FS / 26.0,
-    'ytick.minor.width': FS / 26.0,
-}
+# ---- shared paper style, now owned by paper_style.py (identical values).
+# Re-exported here because group_dist.py and plot_thickness_asymmetry.py import
+# these names from this module; new scripts should import paper_style directly.
+from .paper_style import STYLE, PANEL_W, FS, LW, MS   # noqa: F401
 
 # MGME snapshot dir per Mach for the sweep. Uses the validated post-tau_xx-fix
 # 12-group runs (project_groups_thicken_shock / project_mgme_dsmc_mach_validation:

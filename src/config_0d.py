@@ -17,8 +17,9 @@ VELOCITY_SPACE = {
 # 'bimodal'). Available: 'bkw', 'bimodal', 'maxwellian', 'drifting_maxwellian'.
 #
 # 'bkw' is the validation default: it is an exact solution of the homogeneous
-# Boltzmann equation for the Maxwell molecules this config selects (omega=1),
-# so the run can be scored against analytic <v^4>(t). See validate_0d.py.
+# Boltzmann equation for the pseudo-Maxwell model this config selects (omega=1,
+# alpha=1: Maxwell collision frequency, isotropic scattering), so the run can be
+# scored against analytic <v^4>(t). See validate_0d.py.
 INITIAL_CONDITION = 'bkw'
 INITIAL_CONDITION_PARAMS = {}
 

@@ -1,11 +1,15 @@
-"""Validate the 0-D homogeneous relaxation against exact Maxwell-molecule results.
+"""Validate the 0-D homogeneous relaxation against exact pseudo-Maxwell results.
 
 WHAT THIS SCORES
 ----------------
-The 0-D driver runs omega=1 with sigma_coeff_hat=1, i.e. sigma_T*g = 1: Maxwell
-molecules, the one regime where the Boltzmann collision operator closes in the
-moments. That gives three exact oracles (derived in physics/initial_conditions,
-which also owns the rate constants):
+The 0-D driver runs omega=1 with sigma_coeff_hat=1, i.e. sigma_T*g = 1, and
+alpha=1, i.e. isotropic scattering: the PSEUDO-Maxwell (isotropic Maxwell)
+model, not the inverse-fifth-power potential. sigma_T*g = const is the property
+that closes the Boltzmann collision operator in the moments; the isotropic
+kernel is what fixes the particular constants below. That gives three exact
+oracles (derived in physics/initial_conditions, which also owns the rate
+constants; full derivation and literature map in
+docs/maxwell_molecule_rates.tex):
 
   equilibrium  a Maxwellian is a fixed point -- nothing may move but MC noise
   bimodal      the stress deviator decays at exactly rate 1/2, for ANY u=0 IC
@@ -47,6 +51,7 @@ from numba import types
 from ..config_0d import AMR, COLLISION_PARAMS, MASTER_GRID, VELOCITY_SPACE
 from ..amr import (VelocityGroup, fit_maxent_weights, initial_refine,
                    mu_is_realizable)
+from ..amr.group import _axis_grid_for_leaf
 from ..physics.grid import calculate_velocity_grid
 from ..physics.collide import collide, seed_collide
 from ..physics import initial_conditions as IC
@@ -65,6 +70,7 @@ PLOT_DIR = 'plots'
 # between them, which keeps lightness monotone by construction.
 INK = '#0b0b0b'
 RAMP_LIGHT = '#9085e9'
+RAMP_MID = '#6d5fc8'
 RAMP_DARK = '#4a3aa7'
 
 
@@ -125,8 +131,11 @@ def reconstruct(root):
     simulation is really carrying. (The two differ by the leaf-level quadrature
     error, which is the same quantity the midpoint-node fix bounded.)
 
-    n / ux / m2 are collision invariants; Pij and m4 are the closure's
-    predictions for moments it does not transport.
+    n / ux / m2 are collision invariants; Pij, m4 and m6 are the closure's
+    predictions for moments it does not transport. m6 is the more demanding of
+    the two scalars -- further from the transported five, and weighted toward
+    the tails, where a leaf's maxent shape is least constrained by its own
+    moments.
 
     A leaf with no valid fit (is_empty, or never fitted) contributes through
     its mu instead of through samples it does not have. For n / ux / m2 that
@@ -138,7 +147,7 @@ def reconstruct(root):
     far better than crediting them a stale one.
     """
     out = dict(n=0.0, ux=0.0, m2=0.0, Pxx=0.0, Pyy=0.0, Pzz=0.0,
-               Pxy=0.0, m4=0.0)
+               Pxy=0.0, qx=0.0, m4=0.0, m6=0.0)
     for leaf in root.get_leaves():
         if leaf.is_empty or leaf.w is None:
             if leaf.mu is not None:
@@ -155,12 +164,72 @@ def reconstruct(root):
         out['Pyy'] += (w * y * y).sum()
         out['Pzz'] += (w * z * z).sum()
         out['Pxy'] += (w * x * y).sum()
+        # Q_x = <v_x v^2>: the heat flux at u = 0, and like Pij and m4 a moment
+        # the solver does not transport. Its exact 1/3 decay is the numerator
+        # of the Prandtl oracle (case_prandtl).
+        out['qx'] += (w * x * v2).sum()
         out['m4'] += (w * v2 * v2).sum()
+        out['m6'] += (w * v2 * v2 * v2).sum()
     # Deviator component actually compared against exp(-t/2). Using
     # Pxx - Pyy rather than Pxx - m2/3 keeps it independent of any drift in the
     # trace, so a conservation defect cannot masquerade as a rate error.
     out['dev'] = out['Pxx'] - out['Pyy']
     return out
+
+
+def entropy(root):
+    """S = -int f ln f d^3v over the whole tree, on the fit's own quadrature.
+
+    The weights w are MASSES at the leaf's midpoint nodes (sum w = leaf n), not
+    densities, so the density at a node is w/dV and
+
+        S = -sum_i w_i ln(w_i / dV)
+
+    with dV the node cell volume of that leaf. Getting that dV from anywhere
+    but _axis_grid_for_leaf would be the lam[0]-grid-desync bug in another
+    costume: w is only normalized against the nodes THAT function generates, so
+    a locally re-derived spacing that disagrees puts a constant n*ln(ratio)
+    offset into every leaf. Hence the import rather than (hi-lo)/round(...)
+    inlined here.
+
+    Equivalently -lam.mu + n ln dV, since w = exp(lam.phi) after a successful
+    fit; the sample form is used because it also holds for a leaf whose lam is
+    stale, and because it is the same sum reconstruct() takes its moments from.
+
+    This is the entropy of the RECONSTRUCTION, which is what the multi-group
+    state actually is. Maxent maximizes entropy at fixed moments, so it is an
+    upper bound on the entropy of any f with the same per-leaf moments -- the
+    curve should sit ABOVE the exact one and come down toward it as the
+    partition refines. A coarse partition is not a small perturbation of this:
+    one group is a single Maxwellian, whose entropy is the ceiling BKW_S_EQ
+    from t = 0.
+
+    Leaves with no valid fit are SKIPPED rather than credited from mu, on the
+    same grounds as reconstruct()'s Pij and m4: entropy needs a shape inside
+    the box, and an unfitted leaf has no claim to one. Measured on a 176-leaf
+    BKW run, that is 1 leaf holding 3e-7 of the mass at n_coll = 5e4 -- far
+    below anything read off this -- though it grows to 8 leaves and 2.5e-4 at
+    n_coll = 500, where the fits fail far more often.
+
+    The bound is worth stating carefully because MC noise breaks it: S is
+    CONCAVE in mu, so noisy moments cost entropy in the mean, and a cheap run
+    can put the reconstruction BELOW the true entropy. The effect scales
+    ~1/n_coll (-0.022 nats at n_coll = 500, -0.002 at 5e3, +0.001 at 5e4 on the
+    same tree), so it is a sampling artefact, not a closure statement.
+    """
+    S = 0.0
+    for leaf in root.get_leaves():
+        if leaf.is_empty or leaf.w is None:
+            continue
+        dV = 1.0
+        for dx, (lo, hi) in ((VelocityGroup._dx_master, leaf.xbounds),
+                             (VelocityGroup._dy_master, leaf.ybounds),
+                             (VelocityGroup._dz_master, leaf.zbounds)):
+            dV *= (hi - lo) / len(_axis_grid_for_leaf(dx, lo, hi))
+        w = leaf.w
+        pos = w > 0.0
+        S -= float(np.sum(w[pos] * np.log(w[pos] / dV)))
+    return S
 
 
 def marginal_x(root, vx):
@@ -217,7 +286,107 @@ def marginal_x(root, vx):
     return out
 
 
-def coarsen_pass(root, t, amr_cfg=None, n_coll=None):
+def _axis_log_norm(lam1, lam4, lo, hi, n=257):
+    """log Int_lo^hi exp(lam1 u + lam4 u^2) du, by quadrature.
+
+    Quadrature rather than the erf closed form for the same reason marginal_x
+    uses it: on a bounded box the maxent fit may come back with lam4 >= 0, for
+    which the erf form is not valid. The peak is factored out before exp so a
+    steep leaf cannot overflow.
+    """
+    u = np.linspace(lo, hi, n)
+    e_u = lam1 * u + lam4 * u * u
+    shift = e_u.max()
+    q = np.trapezoid(np.exp(e_u - shift), u)
+    return (shift + np.log(q)) if q > 0 else -np.inf
+
+
+def slice_x(root, vx):
+    """Reconstructed f(vx, 0, 0): a LINE through the origin, not a marginal.
+
+    Why this and not marginal_x: BKW's defining feature at K = 3/5 is that f
+    VANISHES at v = 0 (see initial_conditions.BKW_K_MIN). That hole is a 3-D
+    feature and integrating it out kills it completely -- the exact marginal
+    f(vx) peaks at vx = 0 with no dip whatsoever, so a marginal cannot show
+    whether the closure represents the hole at all. This slice can: the exact
+    value at the origin is 0 and rises to a shell maximum away from it.
+
+    The reconstruction w = exp(lam.phi) with phi = [1, vx, vy, vz, v^2]
+    factorizes across axes, since lam[4] multiplies v^2 = vx^2+vy^2+vz^2:
+
+        w(vx,vy,vz) = e^lam0 * g(vx;lam1) * g(vy;lam2) * g(vz;lam3),
+        g(u;a) = exp(a u + lam4 u^2)
+
+    so the box integral is a PRODUCT of three 1-D integrals and
+    f(vx,0,0) = mu[0] * g(vx;lam1) / (Gx Gy Gz), using g(0)=1. Scaling by the
+    leaf's mu[0] rather than exp(lam[0]) is deliberate -- lam[0] is calibrated
+    against the sample sum on the leaf's own grid, not the continuous integral
+    (memory project_lam0_grid_convention).
+
+    ON THE SEAM: only leaves whose y AND z boxes contain 0 contribute, and with
+    a domain centred on the origin, 0 is itself a split boundary. The half-open
+    [lo, hi) convention below therefore takes a ONE-SIDED limit at that seam,
+    where the piecewise reconstruction need not be continuous. That is the
+    honest value of this estimator, not an artifact to be smoothed away, but it
+    does mean small jumps here are representation error rather than noise.
+    """
+    vx = np.asarray(vx, float)
+    out = np.zeros_like(vx)
+    for leaf in root.get_leaves():
+        if leaf.is_empty or leaf.w is None or leaf.mu is None:
+            continue
+        lam = leaf.lam
+        if not np.all(np.isfinite(lam)) or leaf.mu[0] <= 0:
+            continue
+        ylo, yhi = leaf.ybounds
+        zlo, zhi = leaf.zbounds
+        if not (ylo <= 0.0 < yhi and zlo <= 0.0 < zhi):
+            continue
+        lo, hi = leaf.xbounds
+        log_norm = (_axis_log_norm(lam[1], lam[4], lo, hi)
+                    + _axis_log_norm(lam[2], lam[4], ylo, yhi)
+                    + _axis_log_norm(lam[3], lam[4], zlo, zhi))
+        if not np.isfinite(log_norm):
+            continue
+        inside = (vx >= lo) & (vx < hi)
+        if not np.any(inside):
+            continue
+        e_v = lam[1]*vx[inside] + lam[4]*vx[inside]**2
+        out[inside] += leaf.mu[0] * np.exp(e_v - log_norm)
+    return out
+
+
+def family_m46(leaves):
+    """(m4, m6) contributed by `leaves`, counted exactly as reconstruct() does.
+
+    Unfitted leaves contribute NOTHING, on reconstruct()'s own grounds: m4 and
+    m6 need a shape inside the box and an unfitted leaf has no claim to one.
+    That is not a rounding choice here -- it is why a merge that revives frozen
+    children reads as a moment GAIN rather than a loss, and so why a coarsening
+    run can score better on m4 than the coarsening-off control.
+    """
+    m4 = m6 = 0.0
+    for l in leaves:
+        if l.is_empty or l.w is None:
+            continue
+        v2 = l.x_s * l.x_s + l.y_s * l.y_s + l.z_s * l.z_s
+        m4 += float(np.sum(l.w * v2 * v2))
+        m6 += float(np.sum(l.w * v2 * v2 * v2))
+    return m4, m6
+
+
+def _decision_row(t, parent, children, n_total, gate):
+    """The part of a decision record that every gate can fill in."""
+    merged_n = sum(float(c.mu[0]) for c in children if c.mu is not None)
+    return {'t': float(t), 'gate': gate, 'depth': float(parent.depth),
+            'merged_n': merged_n,
+            'phi': merged_n / n_total if n_total > 0 else 0.0,
+            'n_children': float(len(children)),
+            'n_unfitted': float(sum(1 for c in children
+                                    if c.is_empty or c.w is None))}
+
+
+def coarsen_pass(root, t, amr_cfg=None, n_coll=None, on_decision=None):
     """One coarsening sweep, mirroring the driver's (boltzmann_collision.py).
 
     Kept here so the coarsening tests exercise the same decision logic the
@@ -228,6 +397,14 @@ def coarsen_pass(root, t, amr_cfg=None, n_coll=None):
     threshold carries an MC-noise term that scales as 1/n_coll, so passing the
     config default while relaxing at a cheaper setting would apply a criterion
     stricter than the run deserves and nothing would merge.
+
+    `on_decision`, when given, is called once per candidate family with a dict:
+    which gate it died at, and for families reaching the criterion the mass
+    fraction, measured loss, predicted cost, verdict, and -- for merges
+    actually applied -- the m4/m6 change that merge really caused. Purely
+    diagnostic. The decision path is IDENTICAL with and without it; only the
+    moment bookkeeping is skipped when it is off, since it costs a pass over
+    the family's samples per candidate. Consumed by plot_coarsen_metric.py.
     """
     cfg = AMR if amr_cfg is None else amr_cfg
     rate_threshold = cfg['rate_coarsen_threshold']
@@ -238,6 +415,12 @@ def coarsen_pass(root, t, amr_cfg=None, n_coll=None):
     # mass, and a family's share of the tree is what sets its moment cost.
     n_total = sum(float(l.mu[0]) for l in root.get_leaves()
                   if l.mu is not None)
+
+    # Normalizers for the per-merge moment deltas, taken ONCE per sweep rather
+    # than per candidate: the families merged in one sweep are disjoint and the
+    # global m4/m6 barely move across it, while re-summing every leaf per
+    # candidate would cost more than the sweep.
+    m4_tot, m6_tot = family_m46(root.get_leaves()) if on_decision else (0., 0.)
 
     merges, seen = 0, set()
     for leaf in list(root.get_leaves()):
@@ -251,20 +434,48 @@ def coarsen_pass(root, t, amr_cfg=None, n_coll=None):
         if not all(c.is_leaf() for c in children):
             continue
         if not all(c.can_coarsen(t) for c in children):
+            if on_decision is not None:
+                on_decision(_decision_row(t, parent, children, n_total,
+                                          'lifetime'))
             continue
         if not all(c.rate_ema < rate_threshold for c in children):
+            if on_decision is not None:
+                on_decision(_decision_row(t, parent, children, n_total,
+                                          'rate'))
             continue
-        allow, _, _ = parent.coarsen_allowed(
-            parent.coarsen_info_loss(), n_coll, n_total, cfg)
+        # Split off the loss from the verdict only so the diagnostic can see
+        # it; coarsen_allowed receives exactly what it received before.
+        dS = parent.coarsen_info_loss()
+        allow, score, thr = parent.coarsen_allowed(dS, n_coll, n_total, cfg)
+        rec = None
+        if on_decision is not None:
+            rec = _decision_row(t, parent, children, n_total, 'metric')
+            rec.update(dS=float(dS), score=float(score), thr=float(thr),
+                       allow=float(bool(allow)), applied=0.0,
+                       dm4=np.nan, dm6=np.nan)
         if not allow:
+            if rec is not None:
+                on_decision(rec)
             continue                      # structure veto
-        if parent.merge_children(current_t=t):
+        pre4, pre6 = family_m46(children) if rec is not None else (0., 0.)
+        applied = parent.merge_children(current_t=t)
+        if applied:
             merges += 1
+        if rec is not None:
+            rec['applied'] = float(bool(applied))
+            if applied:
+                # Relative to the WHOLE tree's m4/m6: y_hat predicts the error
+                # the merge introduces globally, so the measurement it is
+                # scored against has to be global too.
+                post4, post6 = family_m46([parent])
+                rec['dm4'] = (post4 - pre4) / m4_tot if m4_tot else np.nan
+                rec['dm6'] = (post6 - pre6) / m6_tot if m6_tot else np.nan
+            on_decision(rec)
     return merges
 
 
 def relax(root, n_t, dt=None, n_coll=None, seed=0, record=None, coarsen=False,
-          amr_cfg=None):
+          amr_cfg=None, on_decision=None):
     """Run the collide -> Euler -> refit cycle on a fixed partition.
 
     `coarsen=True` additionally runs the driver's coarsen sweep each step, and
@@ -278,6 +489,9 @@ def relax(root, n_t, dt=None, n_coll=None, seed=0, record=None, coarsen=False,
 
     `amr_cfg` overrides the config the coarsen sweep reads, for tests that need
     a criterion variant without mutating the shipped AMR dict.
+
+    `on_decision` is forwarded to coarsen_pass; it is inert unless coarsen is
+    True, since there are no merge decisions to report otherwise.
 
     Mirrors the driver's inner loop (same collide call, same forward Euler on
     mu, same stale-fit-on-failure fallback, same empty-leaf reactivation) minus
@@ -363,7 +577,8 @@ def relax(root, n_t, dt=None, n_coll=None, seed=0, record=None, coarsen=False,
                 leaf.accumulate_kl()
 
         if coarsen:
-            coarsen_pass(root, step, amr_cfg=amr_cfg, n_coll=n_coll)
+            coarsen_pass(root, step, amr_cfg=amr_cfg, n_coll=n_coll,
+                         on_decision=on_decision)
 
     hist.append({'t': n_t * dt, 'n_groups': len(root.get_leaves()),
                  **reconstruct(root)})
@@ -389,6 +604,24 @@ def decay_rate(t, y):
 
 def column(hist, key):
     return np.array([h[key] for h in hist])
+
+
+def euler_correct(rate, dt):
+    """Undo forward Euler's inflation of a measured exponential decay rate.
+
+    Stepping y' = -r y with forward Euler gives y_{n+1} = y_n (1 - r dt), so a
+    log-linear fit reports -ln(1 - r dt)/dt, not r. Inverting,
+
+        r = (1 - exp(-r_measured dt)) / dt
+
+    At dt = 0.1 that is +2.6% on the deviator's 1/2 and +1.7% on the heat
+    flux's 1/3. Both biases are small, but they do NOT cancel in the ratio --
+    they push Pr about 0.9% low -- which is the same order as the closure error
+    that remains at the fine end of the group sweep. Hence correcting each rate
+    before forming Pr, and reporting the raw ratio alongside so the correction
+    is auditable rather than load-bearing.
+    """
+    return (1.0 - np.exp(-rate * dt)) / dt
 
 
 # ------------------------------------------------------------------- cases
@@ -427,7 +660,7 @@ def case_equilibrium(n_coll=100000, n_t=20, force_levels=2, dt=None, **kw):
 
 
 def case_bimodal(n_coll=100000, n_t=25, kl_threshold=None, dt=None, **kw):
-    """Stress deviator must decay at exactly rate 1/2 (Maxwell molecules)."""
+    """Stress deviator must decay at exactly rate 1/2 (pseudo-Maxwell)."""
     f0 = IC.bimodal
     root = build_tree(f0, kl_threshold=kl_threshold, **kw)
     hist = relax(root, n_t, dt=dt, n_coll=n_coll)
@@ -474,7 +707,19 @@ def case_bkw(n_coll=100000, n_t=20, kl_threshold=None, K0=IC.BKW_K_MIN,
 
     t = column(hist, 't')
     m4 = column(hist, 'm4')
+    m6 = column(hist, 'm6')
     m4_exact = IC.bkw_m4(t, K0)
+    m6_exact = IC.bkw_m6(t, K0)
+
+    # Scored against the BOX-truncated exact solution as well as the all-space
+    # one. The simulation only holds |v_i| < 3, so part of any deficit against
+    # the closed form is the domain rather than the closure -- and it GROWS as
+    # f spreads, reaching -0.05% (m4) and -0.17% (m6) by t = 3. That is noise
+    # beside a coarse tree's error and a real fraction of a fine tree's, so the
+    # box-referenced columns are the ones to quote at high group count.
+    box = np.array([IC.bkw_moments_box(ti, half_width=DOMAIN[0, 1], K0=K0)
+                    for ti in t])
+    m4_box, m6_box = box[:, 2], box[:, 3]
 
     # Deficits below the Maxwellian ceiling, which is what decays cleanly.
     # Uses each run's OWN equilibrium ceiling (5/3)m2^2 rather than the
@@ -489,11 +734,62 @@ def case_bkw(n_coll=100000, n_t=20, kl_threshold=None, K0=IC.BKW_K_MIN,
         'n_groups': hist[0]['n_groups'],
         'm4_error_t0': m4[0] / m4_exact[0] - 1.0,
         'm4_error_max': np.abs(m4 / m4_exact - 1.0).max(),
+        'm6_error_t0': m6[0] / m6_exact[0] - 1.0,
+        'm6_error_max': np.abs(m6 / m6_exact - 1.0).max(),
+        'm4_error_t0_box': m4[0] / m4_box[0] - 1.0,
+        'm4_error_max_box': np.abs(m4 / m4_box - 1.0).max(),
+        'm6_error_t0_box': m6[0] / m6_box[0] - 1.0,
+        'm6_error_max_box': np.abs(m6 / m6_box - 1.0).max(),
         'rate': rate, 'rate_exact': exact, 'rate_error': rate / exact - 1.0,
         'drift_n': np.abs(column(hist, 'n') / hist[0]['n'] - 1).max(),
         'drift_m2': np.abs(column(hist, 'm2') / hist[0]['m2'] - 1).max(),
         't': t, 'm4': m4, 'm4_exact': m4_exact,
+        'm6': m6, 'm6_exact': m6_exact,
+        'm4_box': m4_box, 'm6_box': m6_box,
         'root': root, 'K0': K0,
+        'hist': hist,
+    }
+
+
+def case_prandtl(n_coll=100000, n_t=30, kl_threshold=None, dt=None, **kw):
+    """Effective Prandtl number of the closure, Pr = lambda_q / lambda_tau.
+
+    Both rates come from ONE run of the `heat_flux` IC, which carries a stress
+    deviator and a heat flux simultaneously. That is deliberate: Pr is a ratio,
+    so a shared tree and a shared Monte-Carlo noise realization cancel in part
+    between numerator and denominator, and two separate runs would only add
+    variance. It is legitimate because dQ/dt has no tau coupling (module
+    docstring), so Q stays a clean single exponential with tau present --
+    which scripts/particle_reference_0d.py confirms, closure-free, to 1.6e-3
+    in log Q with tau_xx = 0.2 present.
+
+    The collision operator's own Pr is exactly 2/3 for any Maxwell-type kernel.
+    What this measures is what the multi-GROUP closure delivers, which is a
+    function of group count: each group is re-Maxwellianized every step, so at
+    low group count there is no within-group degree of freedom left to carry
+    heat flux, Q is over-damped, and Pr rises toward the BGK value of 1.
+    """
+    root = build_tree(IC.heat_flux, kl_threshold=kl_threshold, **kw)
+    hist = relax(root, n_t, dt=dt, n_coll=n_coll)
+    dt = COLLISION_PARAMS['dt'] if dt is None else dt
+
+    t = column(hist, 't')
+    raw_tau = decay_rate(t, column(hist, 'dev'))
+    raw_q = decay_rate(t, column(hist, 'qx'))
+    r_tau = euler_correct(raw_tau, dt)
+    r_q = euler_correct(raw_q, dt)
+    pr = r_q / r_tau
+
+    return {
+        'case': 'prandtl',
+        'n_groups': hist[0]['n_groups'],
+        'rate_tau': r_tau, 'rate_tau_exact': IC.DEVIATOR_DECAY_RATE,
+        'rate_q': r_q, 'rate_q_exact': IC.HEAT_FLUX_DECAY_RATE,
+        'rate_tau_raw': raw_tau, 'rate_q_raw': raw_q,
+        'pr': pr, 'pr_raw': raw_q / raw_tau, 'pr_exact': IC.PRANDTL,
+        'pr_error': pr / IC.PRANDTL - 1.0,
+        'drift_n': np.abs(column(hist, 'n') / hist[0]['n'] - 1).max(),
+        'drift_m2': np.abs(column(hist, 'm2') / hist[0]['m2'] - 1).max(),
         'hist': hist,
     }
 
@@ -517,9 +813,24 @@ def report(res):
         print(f"  deviator decay rate  {res['rate']:.4f}  "
               f"(exact {res['rate_exact']:.4f}, {_pct(res['rate_error'])})")
         print(f"  drift  n {res['drift_n']:.2e}   m2 {res['drift_m2']:.2e}")
+    elif c == 'prandtl':
+        print(f"  deviator rate        {res['rate_tau']:.4f}  "
+              f"(exact {res['rate_tau_exact']:.4f}, "
+              f"{_pct(res['rate_tau']/res['rate_tau_exact'] - 1)})")
+        print(f"  heat-flux rate       {res['rate_q']:.4f}  "
+              f"(exact {res['rate_q_exact']:.4f}, "
+              f"{_pct(res['rate_q']/res['rate_q_exact'] - 1)})")
+        print(f"  Prandtl number       {res['pr']:.4f}  "
+              f"(exact {res['pr_exact']:.4f}, {_pct(res['pr_error'])})"
+              f"   [raw {res['pr_raw']:.4f}]")
+        print(f"  drift  n {res['drift_n']:.2e}   m2 {res['drift_m2']:.2e}")
     elif c == 'bkw':
         print(f"  m4 error at t=0      {_pct(res['m4_error_t0'])}"
-              f"   (max over run {_pct(res['m4_error_max'])})")
+              f"   (max over run {_pct(res['m4_error_max'])})"
+              f"   [vs box {_pct(res['m4_error_t0_box'])}]")
+        print(f"  m6 error at t=0      {_pct(res['m6_error_t0'])}"
+              f"   (max over run {_pct(res['m6_error_max'])})"
+              f"   [vs box {_pct(res['m6_error_t0_box'])}]")
         print(f"  m4-deficit rate      {res['rate']:.4f}  "
               f"(exact {res['rate_exact']:.4f}, {_pct(res['rate_error'])})")
         print(f"  drift  n {res['drift_n']:.2e}   m2 {res['drift_m2']:.2e}")
@@ -636,7 +947,10 @@ def plot_convergence(results, path, dt=None):
     """
     plt = _style()
     g = np.array([r['n_groups'] for r in results], float)
-    e_static = np.abs([r['m4_error_t0'] for r in results]) * 100
+    # Box-referenced: at the fine end the all-space deficit is partly domain
+    # size, not closure error, and this figure's whole point is the fine end.
+    e_static = np.abs([r['m4_error_t0_box'] for r in results]) * 100
+    e_static6 = np.abs([r['m6_error_t0_box'] for r in results]) * 100
     e_rate = np.abs([r['rate_error'] for r in results]) * 100
 
     dt = COLLISION_PARAMS['dt'] if dt is None else dt
@@ -645,10 +959,12 @@ def plot_convergence(results, path, dt=None):
 
     fig, ax = plt.subplots(figsize=(4.6, 3.4))
     ax.axhline(euler_floor, color=INK, lw=1.0, ls='--')
-    ax.text(g[0], euler_floor*1.12, f'forward-Euler floor ($dt={dt:g}$)',
+    ax.text(g[0], euler_floor*1.30, f'forward-Euler floor ($dt={dt:g}$)',
             color=INK, fontsize=7.5, va='bottom')
     ax.loglog(g, e_static, '-o', ms=4.5, mfc='none', mew=1.2,
               color=RAMP_LIGHT, label=r'$\langle v^4\rangle$ at $t=0$ (static)')
+    ax.loglog(g, e_static6, '-^', ms=4.5, mfc='none', mew=1.2,
+              color=RAMP_MID, label=r'$\langle v^6\rangle$ at $t=0$ (static)')
     ax.loglog(g, e_rate, '-s', ms=4.5, mfc='none', mew=1.2,
               color=RAMP_DARK, label='deficit decay rate (dynamic)')
     ax.set_xlabel('groups'), ax.set_ylabel('|error| (%)')
@@ -659,11 +975,49 @@ def plot_convergence(results, path, dt=None):
     print(f'wrote {path}')
 
 
+def plot_prandtl(results, path):
+    """Pr against group count, converging on the exact 2/3.
+
+    Linear y on a log x: the story is a value approaching a constant, and a log
+    y-axis would compress exactly the part of the range the reader is being
+    asked to read. Two reference lines, because the interesting claim is which
+    one the coarse end sits on -- 2/3 is the exact answer for any Maxwell-type
+    kernel, 1 is BGK, and the curve leaving the second for the first is the
+    statement that the closure recovers a real two-rate collision operator once
+    it has enough groups to carry heat flux between them.
+    """
+    plt = _style()
+    g = np.array([r['n_groups'] for r in results], float)
+    pr = np.array([r['pr'] for r in results], float)
+
+    fig, ax = plt.subplots(figsize=(4.6, 3.4))
+    # Labels sit ABOVE their lines in the right-hand margin: va='center' puts
+    # the reference line straight through the text, and the margin keeps them
+    # clear of the curve, which ends at g[-1].
+    ax.axhline(1.0, color=INK, lw=1.0, ls=':')
+    ax.text(g[-1]*1.25, 1.0, 'BGK', color=INK, fontsize=7.5,
+            va='bottom', ha='left')
+    ax.axhline(IC.PRANDTL, color=INK, lw=1.4)
+    ax.text(g[-1]*1.25, IC.PRANDTL, 'exact, $2/3$', color=INK, fontsize=7.5,
+            va='bottom', ha='left')
+    ax.semilogx(g, pr, '-o', ms=5.0, mfc='none', mew=1.3, color=RAMP_DARK,
+                label='MGME closure')
+    ax.set_xlabel('groups')
+    ax.set_ylabel(r'$\mathrm{Pr} = \lambda_q / \lambda_\tau$')
+    ax.set_xlim(g[0]*0.75, g[-1]*4.0)
+    ax.minorticks_on()
+    ax.legend(frameon=False, loc='upper right')
+    fig.tight_layout()
+    fig.savefig(path, dpi=180)
+    print(f'wrote {path}')
+
+
 # --------------------------------------------------------------------- CLI
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
-    ap.add_argument('--case', choices=['all', 'equilibrium', 'bimodal', 'bkw'],
+    ap.add_argument('--case',
+                    choices=['all', 'equilibrium', 'bimodal', 'bkw', 'prandtl'],
                     default='all')
     ap.add_argument('--n-coll', type=int, default=100000)
     ap.add_argument('--steps', type=int, default=20)
@@ -682,11 +1036,24 @@ def main(argv=None):
                          'trusting anything measured on a deep tree.')
     ap.add_argument('--convergence', action='store_true',
                     help='BKW group-count study over several KL thresholds')
+    ap.add_argument('--prandtl', action='store_true',
+                    help='Prandtl-number group-count study: Pr = lambda_q / '
+                         'lambda_tau against group count, converging on 2/3. '
+                         'Defaults --spacing to 0.025 because the fine end of '
+                         'the sweep is where the shipped 0.1 starves a leaf of '
+                         'quadrature nodes.')
+    ap.add_argument('--pr-kl-sweep', type=float, nargs='+',
+                    default=[0.04, 0.02, 0.01, 0.005, 0.002, 0.001],
+                    help='KL thresholds for --prandtl. The shipped ladder gives 8 / 36 / 148 / 232 / 372 / 568 groups on the heat_flux IC.')
     ap.add_argument('--kl-sweep', type=float, nargs='+',
-                    default=[0.04, 0.01, 0.002, 0.0005],
-                    help='KL thresholds for --convergence. The last one gives '
-                         'the full uniform depth-4 octree (4096 groups) and '
-                         'dominates the runtime.')
+                    default=[0.04, 0.03, 0.02, 0.001, 0.0005, 0.0002],
+                    help='KL thresholds for --convergence. Probed to give six '
+                         'DISTINCT trees on BKW at the 0.025 spacing this path '
+                         'defaults to: 8/120/176/344/512/848 groups. The old '
+                         'ladder (0.04/0.01/0.002/0.0005) was calibrated at '
+                         'spacing 0.1 and collapses to 8/176/176/512 here -- '
+                         'see the spacing note above, and re-probe build_tree '
+                         'before changing either knob.')
     ap.add_argument('--plot', action='store_true')
     ap.add_argument('--plot-dir', default=PLOT_DIR)
     args = ap.parse_args(argv)
@@ -694,20 +1061,81 @@ def main(argv=None):
     if args.plot:
         os.makedirs(args.plot_dir, exist_ok=True)
 
+    if args.prandtl:
+        # The fine end of any group sweep is exactly where the shipped 0.1
+        # spacing gives a deep leaf too few nodes to fit on (see --spacing), so
+        # default it down rather than leaving a trap the caller has to know
+        # about. An explicit --spacing still wins.
+        spacing = 0.025 if args.spacing is None else args.spacing
+        results = []
+        for kl in args.pr_kl_sweep:
+            r = case_prandtl(n_coll=args.n_coll, n_t=max(args.steps, 30),
+                             kl_threshold=kl, dt=args.dt, spacing=spacing)
+            r['kl_threshold'] = kl
+            report(r)
+            results.append(r)
+        print('\n  KL        groups   lambda_tau  lambda_q     Pr     vs 2/3')
+        for r in results:
+            print(f"  {r['kl_threshold']:<8g}  {r['n_groups']:<6d}  "
+                  f"{r['rate_tau']:9.4f}  {r['rate_q']:8.4f}  "
+                  f"{r['pr']:7.4f}  {_pct(r['pr_error']):>8}")
+        # A full sweep is ~20 min of collide(); cache the scalars so the
+        # figure can be restyled without paying for it again. Same reason
+        # plot_bkw_closure.py keeps an .npz beside its output.
+        os.makedirs(args.plot_dir, exist_ok=True)
+        cache = os.path.join(args.plot_dir, 'validate_0d_prandtl.npz')
+        np.savez(cache, **{k: np.array([r[k] for r in results]) for k in
+                           ('n_groups', 'kl_threshold', 'rate_tau', 'rate_q',
+                            'pr', 'pr_raw', 'pr_error')})
+        print(f'wrote {cache}')
+        if args.plot:
+            plot_prandtl(results, os.path.join(
+                args.plot_dir, 'validate_0d_prandtl.png'))
+        return 0
+
     if args.convergence:
+        # Same spacing trap as --prandtl: the fine end of the sweep is exactly
+        # where the shipped 0.1 leaves a depth-4 leaf below the n>=8 node floor
+        # (a depth-4 leaf is 0.375 wide, so 0.1 buys 4 nodes/axis and 0.025
+        # buys 15).
+        #
+        # BUT NOTE WHAT ELSE SPACING MOVES. initial_refine splits on the KL
+        # between f0 and the leaf's maxent fit, and that KL is measured on the
+        # fit's OWN quadrature -- so a finer spacing makes every fit better,
+        # drives the measured KL down, and refinement stops EARLIER. The same
+        # KL threshold therefore buys a different tree at a different spacing:
+        # on BKW, kl=0.002 gives 680 groups at spacing 0.1 and only 176 at
+        # 0.025. A KL ladder is consequently not a portable group-count ladder;
+        # it must be re-probed whenever the spacing or the IC changes, or a
+        # sweep silently runs the same tree several times over. Group count,
+        # not KL, is the quantity to report and to compare across studies.
+        spacing = 0.025 if args.spacing is None else args.spacing
         results = []
         for kl in args.kl_sweep:
             r = case_bkw(n_coll=args.n_coll, n_t=args.steps, kl_threshold=kl,
-                         dt=args.dt, spacing=args.spacing)
+                         dt=args.dt, spacing=spacing)
             r['kl_threshold'] = kl
             r['n_coll'] = args.n_coll
             report(r)
             results.append(r)
-        print('\n  KL        groups   m4(t=0)     rate     vs 1/3')
+        print('\n  KL        groups   m4(t=0)   m4 max    m6(t=0)   m6 max '
+              '    rate     vs 1/3      (all errors vs the BOX reference)')
         for r in results:
             print(f"  {r['kl_threshold']:<8g}  {r['n_groups']:<6d}  "
-                  f"{_pct(r['m4_error_t0']):>8}  {r['rate']:7.4f}  "
-                  f"{_pct(r['rate_error']):>8}")
+                  f"{_pct(r['m4_error_t0_box']):>8}  "
+                  f"{_pct(r['m4_error_max_box']):>8}  "
+                  f"{_pct(r['m6_error_t0_box']):>8}  "
+                  f"{_pct(r['m6_error_max_box']):>8}  "
+                  f"{r['rate']:7.4f}  {_pct(r['rate_error']):>8}")
+        os.makedirs(args.plot_dir, exist_ok=True)
+        cache = os.path.join(args.plot_dir, 'validate_0d_convergence.npz')
+        np.savez(cache, **{k: np.array([r[k] for r in results]) for k in
+                           ('n_groups', 'kl_threshold', 'rate', 'rate_error',
+                            'm4_error_t0', 'm4_error_max', 'm6_error_t0',
+                            'm6_error_max', 'm4_error_t0_box',
+                            'm4_error_max_box', 'm6_error_t0_box',
+                            'm6_error_max_box')})
+        print(f'wrote {cache}')
         if args.plot:
             plot_bkw(results, os.path.join(args.plot_dir, 'validate_0d_bkw.png'))
             plot_convergence(results, os.path.join(
@@ -727,6 +1155,10 @@ def main(argv=None):
         if args.plot:
             plot_bimodal(r, os.path.join(args.plot_dir,
                                          'validate_0d_bimodal.png'))
+    if args.case in ('all', 'prandtl'):
+        report(case_prandtl(kl_threshold=args.kl, n_t=max(args.steps, 30),
+                            n_coll=args.n_coll, dt=args.dt,
+                            spacing=args.spacing))
     if args.case in ('all', 'bkw'):
         r = case_bkw(kl_threshold=args.kl, **kw)
         r['kl_threshold'] = args.kl

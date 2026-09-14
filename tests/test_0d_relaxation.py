@@ -6,13 +6,21 @@ physics is. This file scores the physics against closed-form solutions.
 
 WHERE THE ORACLES COME FROM
 ---------------------------
-The 0-D config runs omega=1 with sigma_coeff_hat=1, i.e. sigma_T*g = 1: Maxwell
-molecules, the one regime where the Boltzmann operator closes in the moments.
-physics/initial_conditions derives the consequences; the three used here are
+The 0-D config runs omega=1 with sigma_coeff_hat=1, i.e. sigma_T*g = 1, and
+alpha=1, i.e. isotropic scattering: the PSEUDO-Maxwell model, not the
+inverse-fifth-power potential. sigma_T*g = const is what closes the Boltzmann
+operator in the moments; the isotropic kernel fixes the particular constants.
+physics/initial_conditions derives the consequences; the four used here are
 
   a Maxwellian is a fixed point
   the stress deviator decays at exactly rate 1/2, for ANY u=0 IC
-  <v^4>'s deficit below (5/3)m2^2 decays at exactly rate 1/3
+  <v^4>'s deficit below (5/3)m2^2 decays at exactly rate 1/3, for an
+    ISOTROPIC IC only (bkw) -- anisotropy adds a tau:tau forcing term
+  the heat flux Q_i = <v_i v^2> decays at exactly rate 1/3, for ANY u=0 IC
+
+The last two share a rate by coincidence of the flat angular kernel; the second
+and fourth together fix Pr = 2/3, which is the one oracle here the closure gets
+BADLY wrong at low group count and is therefore the sharpest group-count test.
 
 These are EXACT, not fits to a reference code, so a failure is a real defect
 rather than a disagreement between two approximations.
@@ -37,7 +45,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.physics import initial_conditions as IC
 from src.scripts.validate_0d import (
-    build_tree, relax, reconstruct, marginal_x, decay_rate, column,
+    build_tree, relax, reconstruct, marginal_x, slice_x, decay_rate, column,
+    case_prandtl, euler_correct,
 )
 
 
@@ -50,6 +59,13 @@ N_STEPS = 16
 # shipped 0.04 stops at 8 groups, where <v^4> is ~9.5% off and its relaxation
 # runs ~2x too fast -- see the config comment and validate_0d.py.
 KL_FINE = 0.01
+
+# Fine point for the Prandtl test specifically. NOT KL_FINE: at 0.01 (148
+# groups) the measured deviator rate runs +8% high -- a non-monotone excursion
+# that settles back to +0.3% by 232 groups -- and lambda_tau is Pr's
+# DENOMINATOR, so pinning the test there would rest a closure claim on the one
+# group count where the denominator is least trustworthy.
+KL_PR_FINE = 0.005
 
 
 # --------------------------------------------------------------- coarsening
@@ -459,6 +475,7 @@ def test_initial_condition_registry():
     f = IC.get_initial_condition('bimodal', u=2.0)
     assert f(2.0, 0.0, 0.0) > f(0.0, 0.0, 0.0), 'u override must take effect'
     assert IC.get_initial_condition('bkw') is IC.bkw
+    assert IC.get_initial_condition('heat_flux') is IC.heat_flux
     with pytest.raises(KeyError):
         IC.get_initial_condition('not_a_real_ic')
 
@@ -533,9 +550,9 @@ def bimodal_hist():
 def test_bimodal_deviator_decays_at_the_exact_rate(bimodal_hist):
     """The sharpest available check on the collision kernel itself.
 
-    rate 1/2 follows from the Maxwell-molecule operator with no assumption
-    about f, so it does not care how well the groups represent the (strongly
-    anisotropic) bimodal shape. A wrong sigma coefficient, a wrong g exponent,
+    rate 1/2 follows from the pseudo-Maxwell operator (omega=1, isotropic
+    scattering) with no assumption about f, so it does not care how well the
+    groups represent the (strongly anisotropic) bimodal shape. A wrong sigma coefficient, a wrong g exponent,
     a mis-normalized pair weight or a wrong dt all show up here as a wrong
     slope -- which is why this is the test to look at first when the 0-D
     results move for no obvious reason.
@@ -729,6 +746,122 @@ def test_marginal_includes_inverted_leaves():
         f'marginal lost mass ({total:.4f}); inverted leaves likely skipped')
 
 
+def test_bkw_m6_matches_direct_integration():
+    """The closed form <v^6> = (105/8) K^2 (3-2K) against quadrature on f.
+
+    Derived by hand from the isotropic integral, so it gets checked against the
+    distribution it claims to be a moment of rather than against itself.
+    """
+    from scipy.integrate import quad
+    for K in (0.6, 0.75, 0.9, 1.0):
+        num = quad(lambda v: 4*np.pi * v**8 * IC.bkw(v, 0.0, 0.0, K=K),
+                   0, 40)[0]
+        closed = (105.0 / 8.0) * K**2 * (3.0 - 2.0 * K)
+        assert num == pytest.approx(closed, rel=1e-10), f'K={K}'
+
+    # At equilibrium m6 must hit the Maxwellian value for m2 = 3/2.
+    assert IC.bkw_m6(1e6) == pytest.approx(105.0 / 8.0, rel=1e-9)
+
+
+def test_m6_deficit_is_not_a_pure_exponential():
+    """Pins why the fitted-rate annotation stays on m4 only.
+
+    m4's deficit is (15/4)(1-K)^2 -- exactly exp(-t/3). m6's is
+    (105/8)(3 eps^2 - 2 eps^3) with eps = 1-K, whose log-derivative is
+    (1-eps)/(3-2eps): 0.273 at the eps = 0.4 the run starts from, rising to
+    1/3 as eps -> 0. So it approaches the asymptotic rate FROM BELOW, and a
+    single exponential fitted over the run reports something slower than 1/3.
+    Quoting that against 1/3 would report the cubic term as a rate error,
+    which is what this test exists to prevent.
+    """
+    t = np.linspace(0.0, 3.0, 61)
+    d4 = 3.75 - IC.bkw_m4(t)
+    d6 = 105.0 / 8.0 - IC.bkw_m6(t)
+
+    assert decay_rate(t, d4) == pytest.approx(IC.M4_DEFICIT_DECAY_RATE,
+                                              rel=1e-6)
+    r6 = decay_rate(t, d6)
+    assert r6 < IC.M4_DEFICIT_DECAY_RATE * 0.98, (
+        f'expected m6 deficit to decay slower than 1/3 over this window, '
+        f'got {r6:.4f}')
+    # The instantaneous rate at t=0 is the closed form above; the fit over the
+    # window sits between it and 1/3.
+    eps0 = 1.0 - IC.BKW_K_MIN
+    assert (1 - eps0) / (3 - 2 * eps0) < r6 < IC.M4_DEFICIT_DECAY_RATE
+
+    # ...but asymptotically it is 1/3: measure it late, where eps is small.
+    late = np.linspace(20.0, 26.0, 61)
+    r6_late = decay_rate(late, 105.0 / 8.0 - IC.bkw_m6(late))
+    assert r6_late == pytest.approx(IC.M4_DEFICIT_DECAY_RATE, rel=0.02)
+
+
+def test_reconstruct_reports_m6_at_the_maxwellian_value():
+    """A partitioned Maxwellian's m6 must be the analytic 105/8.
+
+    Same role the m4 check plays for the equilibrium case: it catches a bad
+    v^6 weighting or a leaf-sum that drops groups, independently of any BKW
+    machinery.
+    """
+    root = build_tree(IC.maxwellian, kl_threshold=np.inf, force_levels=2)
+    got = reconstruct(root)
+    assert got['n'] == pytest.approx(1.0, abs=2e-3)
+    assert got['m6'] == pytest.approx(105.0 / 8.0, rel=0.02), (
+        f"m6 {got['m6']:.4f} vs Maxwellian 13.125")
+
+
+def test_slice_reproduces_an_exact_maxwellian():
+    """Pins slice_x's normalization against a case with a closed form.
+
+    slice_x evaluates f on a LINE through the origin, which needs the full 3-D
+    box normalizer rather than the single-axis one marginal_x gets away with.
+    That normalizer is built as a PRODUCT of three 1-D quadratures, valid
+    because exp(lam.phi) factorizes across axes (lam[4] multiplies
+    v^2 = vx^2+vy^2+vz^2). A Maxwellian is the right check: it is represented
+    exactly by the maxent form, so any error here is the normalizer's, not the
+    closure's -- get the product wrong and this is off by a whole factor.
+    """
+    root = build_tree(IC.maxwellian, kl_threshold=np.inf, force_levels=2)
+    assert len(root.get_leaves()) == 64, 'expected two forced octree levels'
+
+    v = np.linspace(-2.0, 2.0, 41)
+    got = slice_x(root, v)
+    exact = IC.maxwellian(v, 0.0, 0.0)
+    rel = np.max(np.abs(got / exact - 1))
+    assert rel < 0.02, f'slice_x off the analytic Maxwellian by {100*rel:.2f}%'
+
+
+def test_slice_shows_the_hole_the_marginal_cannot():
+    """The two shape estimators are not interchangeable, and this says why.
+
+    BKW at K = 3/5 vanishes at v = 0. That hole is a 3-D feature: integrating
+    over vy,vz fills it COMPLETELY, so the exact marginal peaks at vx = 0 with
+    no dip at all. Any figure claiming to show the hole must therefore use the
+    slice, and this pins both halves of that claim so the docstring in
+    plot_bkw_closure cannot rot into a false one.
+    """
+    v = np.linspace(-2.5, 2.5, 401)
+    i0 = np.argmin(np.abs(v))
+
+    marg = IC.bkw_marginal_x(v, 0.0)
+    assert marg[i0] == pytest.approx(marg.max(), rel=1e-6), \
+        'exact marginal should peak at vx=0 -- the hole is not visible in it'
+
+    line = IC.bkw(v, 0.0, 0.0)
+    assert line[i0] == pytest.approx(0.0, abs=1e-12)
+    assert line.max() > 0.05, 'slice should have real shoulders either side'
+
+    # The reconstruction only partly fills the hole: within a leaf the maxent
+    # form cannot vanish at the leaf's own edge, so this is a floor set by the
+    # partition, not by MC noise. Asserted as a band -- it must be well below
+    # the shoulders (the hole is represented) but non-zero (it is not exact).
+    root = build_tree(IC.bkw, kl_threshold=KL_FINE)
+    got = slice_x(root, v)
+    frac = got[i0] / line.max()
+    assert 0.01 < frac < 0.5, (
+        f'reconstructed f(0,0,0) is {100*frac:.1f}% of the exact peak; '
+        'expected a partly-filled hole')
+
+
 # ------------------------------------------------------- closure convergence
 
 def test_more_groups_track_bkw_better():
@@ -765,3 +898,93 @@ def test_shipped_kl_threshold_underrefines_bkw():
     deeper = build_tree(IC.bkw, kl_threshold=AMR['KL_threshold'], max_depth=4)
     assert len(shipped.get_leaves()) == len(deeper.get_leaves()), (
         'KL gate, not max_depth, is what stops refinement at this threshold')
+
+
+# --------------------------------------------------------------- Prandtl
+
+def test_heat_flux_ic_has_its_documented_moments():
+    """The Pr oracle rests on this IC being exactly what its docstring claims.
+
+    Two of these are load-bearing rather than decorative. u = 0 is the
+    precondition for BOTH exact rates, so a drift here would silently invalidate
+    the oracle rather than fail loudly. And the IC has to carry a heat flux AND
+    a deviator at once, which is what lets a single run supply both the
+    numerator and the denominator of Pr.
+    """
+    v = np.linspace(-6.0, 6.0, 161)
+    dv = v[1] - v[0]
+    X, Y, Z = np.meshgrid(v, v, v, indexing='ij')
+    w = IC.heat_flux(X, Y, Z) * dv**3
+    v2 = X*X + Y*Y + Z*Z
+
+    assert w.sum() == pytest.approx(1.0, rel=1e-6)
+    assert (w*X).sum() == pytest.approx(0.0, abs=1e-9)
+    assert (w*v2).sum() == pytest.approx(1.5, rel=1e-6)
+    assert (w*X*v2).sum() == pytest.approx(0.58925565, rel=1e-5)
+    assert (w*X*X).sum() - (w*Y*Y).sum() == pytest.approx(0.5, rel=1e-5)
+
+
+def test_euler_correct_inverts_forward_euler():
+    """Pure arithmetic guard on the integrator correction Pr is formed from.
+
+    Forward Euler on y' = -ry gives y_n = (1 - r dt)^n, whose log-linear slope
+    is -ln(1 - r dt)/dt, not r. The correction has to be exact, because at
+    dt = 0.1 the two rates in Pr are inflated by different amounts (+2.6% and
+    +1.7%) and the difference does not cancel in the ratio.
+    """
+    dt = 0.1
+    r = IC.HEAT_FLUX_DECAY_RATE
+    t = dt * np.arange(30)
+    measured = decay_rate(t, (1.0 - r*dt) ** np.arange(30))
+    assert measured > r, 'forward Euler must read high'
+    assert euler_correct(measured, dt) == pytest.approx(r, rel=1e-12)
+
+
+def test_more_groups_give_a_better_prandtl():
+    """The closure's Pr must converge toward 2/3 as the partition refines.
+
+    This is the sharpest group-count test in the file. Every group is
+    re-Maxwellianized each step, so a coarse tree has no within-group freedom
+    left to carry heat flux: Q is over-damped, and Pr rises toward the BGK
+    value of 1. Only between-group structure can carry it, so the error is a
+    direct readout of how much of f the partition actually resolves.
+
+    Asserted as an ordering plus a factor, in the style of the BKW test -- the
+    coarse error is ~0.36 in Pr and the fine one several times smaller, so
+    seed choice cannot reorder them.
+
+    The deviator rate is checked at BOTH counts on purpose. It is Pr's
+    denominator and it is IC-independent, so if it were drifting with group
+    count it could manufacture a convergence in the ratio that the heat flux
+    had not earned.
+    """
+    coarse = case_prandtl(n_coll=N_COLL, n_t=20, kl_threshold=0.04,
+                          spacing=0.025)
+    fine = case_prandtl(n_coll=N_COLL, n_t=20, kl_threshold=KL_PR_FINE,
+                        spacing=0.025)
+    assert fine['n_groups'] > coarse['n_groups']
+
+    for r in (coarse, fine):
+        assert r['rate_tau'] == pytest.approx(IC.DEVIATOR_DECAY_RATE, rel=0.12), (
+            f"deviator rate off at {r['n_groups']} groups: {r['rate_tau']:.4f}")
+
+    e_coarse = abs(coarse['pr'] - IC.PRANDTL)
+    e_fine = abs(fine['pr'] - IC.PRANDTL)
+    assert e_fine < e_coarse / 2.0, (
+        f"refinement did not improve Pr: {coarse['pr']:.3f} "
+        f"({coarse['n_groups']}g) -> {fine['pr']:.3f} ({fine['n_groups']}g)")
+
+
+def test_coarse_prandtl_is_bgk_like():
+    """Pins the diagnosis, not just the symptom.
+
+    At the shipped KL threshold the closure does not merely have a Pr error --
+    it lands near the BGK value of 1, which is the signature of a single
+    relaxation rate serving both stress and heat flux. Guarding the direction
+    (Pr > 1 rather than < 2/3) keeps the interpretation in the suite: the
+    closure OVER-damps heat flux, it does not under-damp it.
+    """
+    r = case_prandtl(n_coll=N_COLL, n_t=20, kl_threshold=0.04, spacing=0.025)
+    assert r['pr'] > 0.85, f"expected BGK-like Pr near 1, got {r['pr']:.3f}"
+    assert r['rate_q'] > 1.4 * IC.HEAT_FLUX_DECAY_RATE, (
+        'the error must be an over-damped heat flux, not a slow deviator')
