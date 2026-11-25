@@ -328,6 +328,34 @@ def heat_flux(cx, cy, cz, u=1.0/np.sqrt(2.0), beta_hot=1.0, beta_cold=3.0):
                   + (beta_cold/np.pi)**1.5 * np.exp(-beta_cold * r2_c))
 
 
+# ----------------------------------------------------- two-temperature beams
+
+def two_temp_beams(cx, cy, cz, u_cold=-0.6, beta_cold=4.0, u_hot=0.9,
+                   beta_hot=1.2, frac_cold=0.5, beta_perp=3.0):
+    """A cold and a hot beam in vx, off-centre; one Maxwellian in vy, vz.
+
+        f = [ frac_cold * G(vx; u_cold, beta_cold)
+              + (1 - frac_cold) * G(vx; u_hot, beta_hot) ]
+            * (beta_perp/pi) exp(-beta_perp (vy^2 + vz^2)),
+        G(v; u, beta) = sqrt(beta/pi) exp(-beta (v - u)^2).
+
+    Non-equilibrium in x only (like ``bimodal``), but with nothing that a
+    single split at vx = 0 can exploit: the beams have different temperatures
+    (T = 1/beta in this module's exp(-v^2/T) convention: 0.25 and 0.83 at the defaults) and the mixture drifts, so it carries a
+    bulk velocity, a normal-stress anisotropy AND a heat flux at once, and
+    no mirror symmetry ties the groups together. Built as the collision-
+    surrogate test case that should need G >= 3 vx-slabs to represent.
+
+    At the defaults: n = 1, u_x = frac_c u_c + (1-frac_c) u_h = 0.15,
+    <vx^2> = 0.856, <vy^2> = <vz^2> = 1/6. NOT covered by the exact rates
+    above (u != 0), so the reference is an MC trajectory, not an oracle.
+    Separable, so the marginal is just the bracket.
+    """
+    gx = frac_cold * np.sqrt(beta_cold/np.pi) * np.exp(-beta_cold*(cx - u_cold)**2) \
+        + (1.0 - frac_cold) * np.sqrt(beta_hot/np.pi) * np.exp(-beta_hot*(cx - u_hot)**2)
+    return gx * (beta_perp/np.pi) * np.exp(-beta_perp*(cy**2 + cz**2))
+
+
 # --------------------------------------------------------- equilibrium
 
 def maxwellian(cx, cy, cz, T=1.0):
@@ -352,6 +380,7 @@ INITIAL_CONDITIONS = {
     'bkw': bkw,
     'bimodal': bimodal,
     'heat_flux': heat_flux,
+    'two_temp_beams': two_temp_beams,
     'maxwellian': maxwellian,
     'drifting_maxwellian': drifting_maxwellian,
 }
