@@ -7,7 +7,7 @@ from ..physics.grid import calculate_velocity_grid
 from ..physics.collide import collide
 from ..config_1d import (CONSTANTS, FREESTREAM_PARAMS, PHYS_SPACE,
                           VELOCITY_SPACE, SIMULATION_PARAMS, AMR, MASTER_GRID,
-                          THRESHOLDS, CONVERGENCE)
+                          CONVERGENCE)
 from ..amr import VelocityGroup, fit_maxent_weights
 from ..amr.shock_amr import (bounds_list_from_leaves, apply_splits,
                               apply_coarsens)
@@ -118,8 +118,8 @@ def run_simulation():
     # cells sit on the pure freestream/RH states (not mid-ramp). Widened from
     # +/-5 to +/-10: the blended ramp is not a consistent shock state, so the
     # solver must relax it during startup; a narrower ramp gives sharper startup
-    # fluxes that, at finer dx (num_xj high), push groups past T_CAP into
-    # runaway-hot realizability collapses. Wider ramp halves the startup gradient.
+    # fluxes that, at finer dx (num_xj high), drive tail groups runaway-hot.
+    # Wider ramp halves the startup gradient.
     transition_start = -10
     transition_end = 10
     ramp_length = transition_end - transition_start
@@ -329,26 +329,6 @@ def run_simulation():
 
     n_iters = int(np.ceil(int(t_end / dt) / 100) * 100) + 1
 
-    # Realizability limiter: lowest translational T a (cell, group) is allowed
-    # to carry after the Euler update. Groups below this are projected back by
-    # raising e (mass + momentum untouched). Cumulative repair is tracked so we
-    # can confirm it stays negligible vs. domain totals.
-    REAL_T_FLOOR = 1e-8
-    # Upper realizability bound. The disc>=0 limiter only guards NEGATIVE
-    # effective T; a tail group that collide loads with a far-out-of-box
-    # scattered velocity (unclamped deposit) gets a mean OUTSIDE its box and a
-    # huge +T -> Newton can't fit it -> flux frozen -> a_plus (box-bounded)
-    # under-dissipates it -> forward-Euler blows it up (saw cell-E -> 1e5,
-    # domain E -> 2e6). No truncated state with all mass in the velocity box
-    # can have effective T above ~(half the box span)^2, so cap there: any
-    # group past it is a runaway and is collapsed to rest like a starved one.
-    T_CAP = ((CX_UB - CX_LB) / 2.0) ** 2
-    rl_dener   = 0.0    # cumulative energy added by the (bounded) e-floor
-    rl_dmass   = 0.0    # cumulative mass adjustment from clamping n<0
-    rl_eener   = 0.0    # cumulative energy change from collapsing starved groups
-    rl_pshrink = 0.0    # cumulative |p| removed by the conservative momentum shrink
-    rl_hot     = 0.0    # cumulative energy removed by collapsing runaway-hot groups
-
     # Convergence auto-stop: rolling history of the downstream T plateau (see
     # CONVERGENCE in config_1d). Runs can't be restarted, so we halt when T_down
     # stops evolving rather than at a fixed t_end.
@@ -486,71 +466,6 @@ def run_simulation():
 
         U += (k1_f + k1_c) * dt
 
-        # --- Realizability limiter (conservative) ----------------------
-        # Forward-Euler can push a (cell, group) out of the realizable set
-        # e*n - |p|^2 >= 0 (negative effective T), which corrupts the cell
-        # temperature and spreads on fine partitions. The earlier "raise e to
-        # the boundary" repair was NON-conservative and self-amplifying: adding
-        # thermal energy grows velocities -> more violations -> more injection
-        # -> runaway (blew domain E to 1e9). Instead project CONSERVATIVELY:
-        #   (1) sub-floor / negative-density groups carry only noise -> collapse
-        #       to a rest state at the floor T (keep n for mass; drop p; e->floor).
-        #   (2) real groups: floor e to the (tiny) thermal minimum, then SHRINK
-        #       |p| onto the realizable boundary holding (n, e) fixed. Shrinking
-        #       directed momentum can only REMOVE spurious KE, so it cannot
-        #       inject energy or run away.
-        # Either way the *stored* state stays realizable -- which guarding only
-        # the fit (generate_regular_samples) never achieved.
-        rho_floor = THRESHOLDS['cell_rho_floor']
-        n_u = U[..., 0]
-        # (1) sub-floor / negative density -> rest state at floor T
-        starved = n_u < rho_floor
-        if starved.any():
-            n_s = np.maximum(n_u[starved], 0.0)
-            rl_dmass += float((n_s - n_u[starved]).sum())
-            rl_eener += float((1.5 * n_s * REAL_T_FLOOR - U[..., 4][starved]).sum())
-            U[..., 0][starved] = n_s
-            U[..., 1][starved] = 0.0
-            U[..., 2][starved] = 0.0
-            U[..., 3][starved] = 0.0
-            U[..., 4][starved] = 1.5 * n_s * REAL_T_FLOOR
-        # (1b) runaway-hot groups -> collapse to rest like starved. Catches the
-        # box-inconsistent blowup the disc>=0 test misses (huge +T, not -T):
-        # T_eff = 2/3*(e/n - |p|^2/n^2) > T_CAP means a non-physical state that
-        # the fit cannot represent and forward-Euler will amplify. Collapse
-        # keeps mass (n), drops directed p, floors e -> removes the spurious
-        # energy before it spreads. Non-conservative by design (that energy is
-        # itself spurious), tracked in rl_hot.
-        n_u  = U[..., 0]
-        real = n_u >= rho_floor
-        with np.errstate(divide='ignore', invalid='ignore'):
-            T_eff = (2.0 / 3.0) * (U[..., 4] / n_u
-                                   - (U[..., 1]**2 + U[..., 2]**2 + U[..., 3]**2) / n_u**2)
-        hot = real & np.isfinite(T_eff) & (T_eff > T_CAP)
-        if hot.any():
-            rl_hot += float((U[..., 4][hot] - 1.5 * n_u[hot] * REAL_T_FLOOR).sum())
-            U[..., 1][hot] = 0.0
-            U[..., 2][hot] = 0.0
-            U[..., 3][hot] = 0.0
-            U[..., 4][hot] = 1.5 * n_u[hot] * REAL_T_FLOOR
-        # (2) real groups: bounded energy floor, then conservative |p| shrink
-        n_u     = U[..., 0]
-        real    = n_u >= rho_floor
-        e_floor = 1.5 * n_u * REAL_T_FLOOR
-        lowE    = real & (U[..., 4] < e_floor)
-        if lowE.any():
-            rl_dener += float((e_floor[lowE] - U[..., 4][lowE]).sum())
-            U[..., 4] = np.where(lowE, e_floor, U[..., 4])
-        p2     = U[..., 1]**2 + U[..., 2]**2 + U[..., 3]**2
-        p2_max = n_u * (U[..., 4] - 1.5 * n_u * REAL_T_FLOOR)     # |p|^2 for T>=T_floor
-        bad    = real & (p2 > p2_max) & (p2 > 0.0)
-        if bad.any():
-            s_full = np.where(bad, np.sqrt(np.maximum(p2_max, 0.0) / np.where(p2 > 0.0, p2, 1.0)), 1.0)
-            rl_pshrink += float((np.sqrt(p2[bad]) * (1.0 - s_full[bad])).sum())
-            U[..., 1] = U[..., 1] * s_full
-            U[..., 2] = U[..., 2] * s_full
-            U[..., 3] = U[..., 3] * s_full
-
         # Carry k1_c forward for next step's AMR signal update.
         k1_c_prev = k1_c
 
@@ -563,9 +478,6 @@ def run_simulation():
             with open(f2, 'wb') as file:
                 np.save(file, Tx_hist)
             print(t * dt, t + 0, f'num_groups={num_groups}',
-                  f'| realizability repair (cum): +E_floor={rl_dener:.3e} '
-                  f'p_shrunk={rl_pshrink:.3e} starve_dE={rl_eener:.3e} '
-                  f'hot_dE={rl_hot:.3e} '
                   f'(domain E={float(U[..., 4].sum()):.2f})', flush=True)
 
             f3 = os.path.join(outdir, 'tau{}.npy'.format(t + 0))

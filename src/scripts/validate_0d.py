@@ -664,16 +664,22 @@ def case_bimodal(n_coll=100000, n_t=25, kl_threshold=None, dt=None, **kw):
     f0 = IC.bimodal
     root = build_tree(f0, kl_threshold=kl_threshold, **kw)
     hist = relax(root, n_t, dt=dt, n_coll=n_coll)
+    dt = COLLISION_PARAMS['dt'] if dt is None else dt
 
     t = column(hist, 't')
     dev = column(hist, 'dev')
-    rate = decay_rate(t, dev)
+    raw = decay_rate(t, dev)
+    # Reported in continuous time, like case_prandtl's, so that rows measured
+    # at different dt are comparable and the residual is a property of the
+    # collision routine rather than of the integrator. The deviator is a clean
+    # single exponential, which is what makes euler_correct exact here.
+    rate = euler_correct(raw, dt)
     exact = IC.DEVIATOR_DECAY_RATE
 
     return {
         'case': 'bimodal',
         'n_groups': hist[0]['n_groups'],
-        'rate': rate, 'rate_exact': exact,
+        'rate': rate, 'rate_exact': exact, 'rate_raw': raw,
         'rate_error': rate / exact - 1.0,
         'drift_n': np.abs(column(hist, 'n') / hist[0]['n'] - 1).max(),
         'drift_m2': np.abs(column(hist, 'm2') / hist[0]['m2'] - 1).max(),
@@ -691,15 +697,15 @@ def case_bkw(n_coll=100000, n_t=20, kl_threshold=None, K0=IC.BKW_K_MIN,
     A single group gets the second trivially right and the first badly wrong, so
     quoting only one of them flatters the method.
 
-    rate_error still carries a forward-Euler contribution, since the driver
-    steps mu with explicit Euler: a scheme decaying at the exact rate r reports
-    -ln(1 - r*dt)/dt, i.e. +1.7% at r = 1/3, dt = 0.1. That is a FLOOR on
-    rate_error at dt=0.1, and it is worth subtracting before blaming the
-    closure -- at 176 groups the total +5.5% splits as ~1.7 points Euler and
-    ~3.8 points closure (refining to dt=0.025 gives +4.0% total, with the
-    closure part barely moving), while at 4096 groups the total is +0.9%,
-    i.e. below the Euler floor, so the closure error has essentially gone. Use
-    --dt to reproduce that split.
+    rate is the CONTINUOUS-TIME rate: the driver steps mu with explicit Euler,
+    so a scheme decaying at the exact r reports -ln(1 - r*dt)/dt from a
+    log-linear fit (+1.7% at r = 1/3, dt = 0.1), and euler_correct inverts
+    that before rate_error is formed. rate_error is therefore closure error
+    alone -- what used to be a +1.7 point floor on it at dt=0.1 is gone, and
+    the raw fit is kept as rate_raw for auditing. Historically the uncorrected
+    +5.5% at 176 groups split as ~1.7 points Euler and ~3.8 points closure;
+    that ~3.8 is what rate_error now reports directly. Use --dt to confirm the
+    correction by checking that rate_error barely moves with dt.
     """
     f0 = IC.bkw if K0 == IC.BKW_K_MIN else (lambda a, b, c: IC.bkw(a, b, c, K0))
     root = build_tree(f0, kl_threshold=kl_threshold, **kw)
@@ -726,8 +732,27 @@ def case_bkw(n_coll=100000, n_t=20, kl_threshold=None, K0=IC.BKW_K_MIN,
     # analytic 15/4, so the |v|<3 box truncation (which costs m2 ~5e-5 and m4
     # ~0.2%) does not leak into the measured rate.
     ceiling = (5.0 / 3.0) * column(hist, 'm2')**2
-    rate = decay_rate(t, ceiling - m4)
+    raw = decay_rate(t, ceiling - m4)
+    # Corrected back to continuous time before it is scored against 1/3, so
+    # rate_error is closure error only. Valid because this deficit IS a single
+    # exponential; rate6 below is not one, so it is left uncorrected.
+    rate = euler_correct(raw, COLLISION_PARAMS['dt'] if dt is None else dt)
     exact = IC.M4_DEFICIT_DECAY_RATE
+
+    # The m6 deficit below its own Maxwellian ceiling (35/9) m2^3 relaxes too,
+    # but NOT as a pure exponential -- see IC.bkw_m6. With eps = 1 - K it goes
+    # as 3 eps^2 - 2 eps^3, whose log-derivative (1 - eps)/(3 - 2 eps) rises
+    # from 0.273 at the eps = 0.4 this IC starts from to 1/3 only as eps -> 0.
+    # So 1/3 is the ASYMPTOTIC rate, not what a fit over a finite window
+    # returns, and comparing a fitted rate against it would charge the eps^3
+    # term to the closure. The reference here is instead the same log-linear
+    # fit applied to the EXACT deficit on the SAME time grid, which is why it
+    # is computed per run rather than tabulated as a constant: unlike the m4
+    # rate's 1/3, it depends on n_t and dt (0.2891 over t = 0..3).
+    eps = 1.0 - IC.bkw_K(t, K0)
+    ceiling6 = (35.0 / 9.0) * column(hist, 'm2')**3
+    rate6 = decay_rate(t, ceiling6 - m6)
+    exact6 = decay_rate(t, (105.0 / 8.0) * (3 * eps**2 - 2 * eps**3))
 
     return {
         'case': 'bkw',
@@ -741,6 +766,9 @@ def case_bkw(n_coll=100000, n_t=20, kl_threshold=None, K0=IC.BKW_K_MIN,
         'm6_error_t0_box': m6[0] / m6_box[0] - 1.0,
         'm6_error_max_box': np.abs(m6 / m6_box - 1.0).max(),
         'rate': rate, 'rate_exact': exact, 'rate_error': rate / exact - 1.0,
+        'rate_raw': raw,
+        'rate6': rate6, 'rate6_exact': exact6,
+        'rate6_error': rate6 / exact6 - 1.0,
         'drift_n': np.abs(column(hist, 'n') / hist[0]['n'] - 1).max(),
         'drift_m2': np.abs(column(hist, 'm2') / hist[0]['m2'] - 1).max(),
         't': t, 'm4': m4, 'm4_exact': m4_exact,
@@ -833,6 +861,9 @@ def report(res):
               f"   [vs box {_pct(res['m6_error_t0_box'])}]")
         print(f"  m4-deficit rate      {res['rate']:.4f}  "
               f"(exact {res['rate_exact']:.4f}, {_pct(res['rate_error'])})")
+        print(f"  m6-deficit rate      {res['rate6']:.4f}  "
+              f"(window-matched exact {res['rate6_exact']:.4f}, "
+              f"{_pct(res['rate6_error'])})")
         print(f"  drift  n {res['drift_n']:.2e}   m2 {res['drift_m2']:.2e}")
 
 
@@ -1119,18 +1150,21 @@ def main(argv=None):
             report(r)
             results.append(r)
         print('\n  KL        groups   m4(t=0)   m4 max    m6(t=0)   m6 max '
-              '    rate     vs 1/3      (all errors vs the BOX reference)')
+              '   m4 rate    vs 1/3    m6 rate   vs fit'
+              '      (all errors vs the BOX reference)')
         for r in results:
             print(f"  {r['kl_threshold']:<8g}  {r['n_groups']:<6d}  "
                   f"{_pct(r['m4_error_t0_box']):>8}  "
                   f"{_pct(r['m4_error_max_box']):>8}  "
                   f"{_pct(r['m6_error_t0_box']):>8}  "
                   f"{_pct(r['m6_error_max_box']):>8}  "
-                  f"{r['rate']:7.4f}  {_pct(r['rate_error']):>8}")
+                  f"{r['rate']:8.4f}  {_pct(r['rate_error']):>8}  "
+                  f"{r['rate6']:8.4f}  {_pct(r['rate6_error']):>8}")
         os.makedirs(args.plot_dir, exist_ok=True)
         cache = os.path.join(args.plot_dir, 'validate_0d_convergence.npz')
         np.savez(cache, **{k: np.array([r[k] for r in results]) for k in
                            ('n_groups', 'kl_threshold', 'rate', 'rate_error',
+                            'rate6', 'rate6_exact', 'rate6_error',
                             'm4_error_t0', 'm4_error_max', 'm6_error_t0',
                             'm6_error_max', 'm4_error_t0_box',
                             'm4_error_max_box', 'm6_error_t0_box',

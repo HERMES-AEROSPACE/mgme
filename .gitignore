@@ -79,3 +79,6 @@ src/table_optimize.py
 src/uplot_gridstudy.py
 src/virtual_collisions.py
 src/working_virtual_coll.py
+
+# personal review slides (local only)
+slides/

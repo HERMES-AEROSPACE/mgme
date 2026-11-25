@@ -294,6 +294,18 @@ def bimodal(cx, cy, cz, u=1.0, beta=3.0):
         * np.exp(-beta * (cy**2 + cz**2))
 
 
+def bimodal_marginal_x(vx, u=1.0, beta=3.0):
+    """Exact marginal f(vx) = int f dvy dvz for ``bimodal``.
+
+    The IC is separable, so integrating out vy,vz only strips the (beta/pi)
+    factors off the transverse Gaussian: the SHAPE along vx is the same one
+    the slice f(vx,0,0) shows, rescaled. That is not true of ``heat_flux``,
+    whose two beams carry different betas -- see heat_flux_marginal_x.
+    """
+    return 0.5 * np.sqrt(beta/np.pi) \
+        * (np.exp(-beta*(vx - u)**2) + np.exp(-beta*(vx + u)**2))
+
+
 # ----------------------------------------------------------- heat flux
 
 def heat_flux(cx, cy, cz, u=1.0/np.sqrt(2.0), beta_hot=1.0, beta_cold=3.0):
@@ -326,6 +338,19 @@ def heat_flux(cx, cy, cz, u=1.0/np.sqrt(2.0), beta_hot=1.0, beta_cold=3.0):
     r2_c = (cx + u)**2 + cy**2 + cz**2
     return 0.5 * ((beta_hot/np.pi)**1.5 * np.exp(-beta_hot * r2_h)
                   + (beta_cold/np.pi)**1.5 * np.exp(-beta_cold * r2_c))
+
+
+def heat_flux_marginal_x(vx, u=1.0/np.sqrt(2.0), beta_hot=1.0, beta_cold=3.0):
+    """Exact marginal f(vx) = int f dvy dvz for ``heat_flux``.
+
+    Each beam contributes sqrt(beta/pi) rather than the slice's (beta/pi)^1.5,
+    so the cold beam -- the taller and narrower of the two -- loses a factor
+    beta_cold/beta_hot = 3 of its prominence relative to the hot one on the way
+    from the slice to the marginal. The two views are therefore genuinely
+    different statements about this IC, unlike for the separable ``bimodal``.
+    """
+    return 0.5 * (np.sqrt(beta_hot/np.pi) * np.exp(-beta_hot*(vx - u)**2)
+                  + np.sqrt(beta_cold/np.pi) * np.exp(-beta_cold*(vx + u)**2))
 
 
 # ----------------------------------------------------- two-temperature beams
