@@ -50,7 +50,8 @@ from numba import njit
 from scipy.optimize import minimize
 
 from ..amr import fit_maxent_weights
-from ..amr.group import calc_moment
+from ..config_0d import MASTER_GRID, VELOCITY_SPACE
+from ..amr.group import calc_moment, mu_is_realizable
 from ..physics import initial_conditions as IC
 from ..physics.collide import collide, seed_collide
 from ..physics.maxent import residual_scale
@@ -61,6 +62,20 @@ from .tt_equilibrium import ALPHA, NAMES, OMEGA, rms
 
 RESULTS_DIR = os.path.join(os.path.dirname(__file__), 'results')
 LO, HI = DOMAIN[:, 0], DOMAIN[:, 1]
+
+
+def set_domain(half):
+    """Widen the velocity box to [-half, half]^3 for this process only.
+
+    DOMAIN is shared by reference with validate_0d (tree root) and LO/HI here
+    (collide's clamp and the split-position search), so it is updated IN PLACE.
+    MASTER_GRID / VELOCITY_SPACE are updated too; config_0d.py on disk is
+    untouched. Call before any stage builds a tree.
+    """
+    DOMAIN[:] = np.array([[-half, half]] * 3, dtype=float)
+    MASTER_GRID['bounds'] = ((-half, half),) * 3
+    for ax in 'xyz':
+        VELOCITY_SPACE[f'c{ax}_range'] = (-half, half)
 
 
 def path(args, what):
@@ -131,8 +146,13 @@ def closure_error(leaves, f0):
     return kl, mf, mw
 
 
-def optimal_splits(f0, G, spacing, init=None):
-    """Split positions minimizing KL(f0 || closure) for G slabs (Nelder-Mead)."""
+def optimal_splits(f0, G, spacing, init=None, min_gap=0.3):
+    """Split positions minimizing KL(f0 || closure) for G slabs (Nelder-Mead).
+
+    min_gap: smallest allowed distance between neighbouring splits. If the
+    starting point violates it every evaluation is penalized and the search
+    returns the start unchanged (this happened for mott_smith at G >= 4).
+    """
     if G == 1:
         return []
     if init is None:
@@ -144,7 +164,7 @@ def optimal_splits(f0, G, spacing, init=None):
 
     def obj(s):
         s = np.sort(s)
-        if s[0] <= LO[0] + 0.3 or s[-1] >= HI[0] - 0.3 or np.any(np.diff(s) < 0.3):
+        if s[0] <= LO[0] + 0.3 or s[-1] >= HI[0] - 0.3 or np.any(np.diff(s) < min_gap):
             return 1e3
         leaves = build_partition(f0, s, spacing)
         return 1e3 if leaves is None else closure_error(leaves, f0)[0]
@@ -161,7 +181,7 @@ def stage_represent(args):
     rows = {}
     for G in range(1, args.G_max + 1):
         t0 = time.perf_counter()
-        s = optimal_splits(f0, G, args.spacing)
+        s = optimal_splits(f0, G, args.spacing, min_gap=args.min_gap)
         leaves = build_partition(f0, s, args.spacing)
         kl, mf, mw = closure_error(leaves, f0)
         if head is None:
@@ -184,7 +204,7 @@ def partition_from_args(args):
     else:
         rp = path(args, 'represent.json')
         cached = json.load(open(rp)) if os.path.exists(rp) else {}
-        s = cached[str(args.G)]['splits'] if str(args.G) in cached else optimal_splits(f0, args.G, args.spacing)
+        s = cached[str(args.G)]['splits'] if str(args.G) in cached else optimal_splits(f0, args.G, args.spacing, min_gap=args.min_gap)
     leaves = build_partition(f0, s, args.spacing)
     assert leaves is not None and len(leaves) == args.G, (s, args.G)
     return leaves, s
@@ -207,6 +227,15 @@ def mono_rate(fits, bounds, n_coll):
     c = collide(xs, ys, zs, w, len(w), bounds, len(fits), n_coll,
                 LO[0], HI[0], LO[1], HI[1], LO[2], HI[2], KEY_TYPE, 1.0, OMEGA, ALPHA)
     return np.array(c).T                                                    # (G, 5)
+
+
+def realizable(mu, b, n_threshold=1e-6):
+    """Necessary conditions for a fit on box b = [xlo, xhi, ylo, yhi, zlo, zhi]:
+    positive mass and temperature, and the mean velocity inside the box."""
+    if not mu_is_realizable(mu, n_threshold):
+        return False
+    u = mu[1:4] / mu[0]
+    return bool(np.all(u > b[0::2]) and np.all(u < b[1::2]))
 
 
 def pairs_of(G):
@@ -323,7 +352,22 @@ def stage_sample(args):
         k = rng.integers(0, trajs.shape[0], n)
         j = rng.integers(0, trajs.shape[1], n)
         base = np.array([box.x(trajs[a, b]) for a, b in zip(k, j)])
-        return np.clip(base + args.tube * rng.uniform(-1, 1, (n, D)), -1, 1)
+        X = np.clip(base + args.tube * rng.uniform(-1, 1, (n, D)), -1, 1)
+        if args.sampling == 'tube_rej':
+            # per-GROUP rejection: redraw a group's 5 perturbations until its
+            # moments are realizable (n, T > 0, mean inside its own box); after
+            # args.rej_tries misses keep the unperturbed trajectory values.
+            for i in range(n):
+                for g in range(G):
+                    sl = slice(5 * g, 5 * g + 5)
+                    for _ in range(args.rej_tries):
+                        if realizable(box.mu(X[i])[g], bounds[g]):
+                            break
+                        X[i, sl] = np.clip(base[i, sl] + args.tube * rng.uniform(-1, 1, 5), -1, 1)
+                    else:
+                        if not realizable(box.mu(X[i])[g], bounds[g]):
+                            X[i, sl] = base[i, sl]
+        return X
 
     X = draw(args.n_train)
     Ym = np.full((args.n_train, G, 5), np.nan)
@@ -596,6 +640,10 @@ def main(argv=None):
     ap.add_argument('--splits', type=float, nargs='*', default=None,
                     help='explicit vx split positions (overrides the KL-optimal ones)')
     ap.add_argument('--tag', default=None)
+    ap.add_argument('--domain', type=float, default=None,
+                    help='half-width of the velocity box (default: config_0d, +-3)')
+    ap.add_argument('--min-gap', type=float, default=0.3,
+                    help='smallest distance between neighbouring vx splits in the KL-optimal search')
     ap.add_argument('--spacing', type=float, default=0.1)
     ap.add_argument('--n-coll', type=int, default=200000)
     ap.add_argument('--seed', type=int, default=0)
@@ -604,7 +652,9 @@ def main(argv=None):
     ap.add_argument('--n-traj', type=int, default=4)
     ap.add_argument('--margin', type=float, default=0.1)
     ap.add_argument('--delta', type=float, default=0.1)
-    ap.add_argument('--sampling', choices=['tube', 'box'], default='tube')
+    ap.add_argument('--sampling', choices=['tube', 'tube_rej', 'box'], default='tube')
+    ap.add_argument('--rej-tries', type=int, default=50,
+                    help='tube_rej: redraws of a group before falling back to its trajectory value')
     ap.add_argument('--tube', type=float, default=0.15,
                     help="tube half-width as a fraction of each input's box half-width")
     ap.add_argument('--n-train', type=int, default=4000)
@@ -616,6 +666,8 @@ def main(argv=None):
     ap.add_argument('--tt-ranks', type=int, nargs='+', default=[2, 4])
     ap.add_argument('--nswp', type=int, default=20)
     args = ap.parse_args(argv)
+    if args.domain is not None:
+        set_domain(args.domain)
     os.makedirs(RESULTS_DIR, exist_ok=True)
     {'represent': stage_represent, 'trajectory': stage_trajectory,
      'sample': stage_sample, 'score': stage_score}[args.stage](args)

@@ -381,6 +381,38 @@ def two_temp_beams(cx, cy, cz, u_cold=-0.6, beta_cold=4.0, u_hot=0.9,
     return gx * (beta_perp/np.pi) * np.exp(-beta_perp*(cy**2 + cz**2))
 
 
+def mott_smith(cx, cy, cz, mach=5.0, T1=0.1, alpha=0.5, gamma=5.0/3.0):
+    """Mott-Smith shock state: upstream + downstream Maxwellians, isotropic each.
+
+        f = w_up M(u1, T1) + (1 - w_up) M(u2, T2),   M(u, T) = Maxwellian at (u, 0, 0)
+
+    The Rankine-Hugoniot jump from upstream Mach ``mach`` (a = sqrt(gamma T / 2)
+    in this module's T = 1/beta convention) fixes u2 and T2. ``alpha`` is the
+    Mott-Smith mixing fraction in density-weighted form: the PARTICLE weight of
+    the upstream beam is w_up = alpha n1 / (alpha n1 + (1 - alpha) n2), with
+    n2/n1 the density ratio, so alpha = 0.5 is the shock centre. Total n = 1.
+
+    Unlike ``two_temp_beams`` each beam is isotropic at its own temperature
+    (that one shares a single beta_perp), which is what a shock's interior is.
+    The shock frame is used: both beams drift in +x. At the defaults (Mach 5,
+    T1 = 0.1): u1 = 1.44, u2 = 0.40, T2/T1 = 8.7, n2/n1 = 3.57, w_up = 0.22,
+    and the upstream beam is narrow (sigma = sqrt(T1/2) = 0.22).
+    NOT covered by the exact rates (u != 0): the reference is an MC trajectory.
+    """
+    M2 = mach**2
+    ratio = (gamma + 1.0) * M2 / ((gamma - 1.0) * M2 + 2.0)
+    T2 = T1 * (2.0*gamma*M2 - (gamma - 1.0)) * ((gamma - 1.0)*M2 + 2.0) \
+        / ((gamma + 1.0)**2 * M2)
+    u1 = mach * np.sqrt(gamma * T1 / 2.0)
+    u2 = u1 / ratio
+    w_up = alpha / (alpha + (1.0 - alpha) * ratio)
+
+    def mw(u, T):
+        return (1.0/(np.pi*T)**1.5) * np.exp(-((cx - u)**2 + cy**2 + cz**2) / T)
+
+    return w_up * mw(u1, T1) + (1.0 - w_up) * mw(u2, T2)
+
+
 # --------------------------------------------------------- equilibrium
 
 def maxwellian(cx, cy, cz, T=1.0):
@@ -406,6 +438,7 @@ INITIAL_CONDITIONS = {
     'bimodal': bimodal,
     'heat_flux': heat_flux,
     'two_temp_beams': two_temp_beams,
+    'mott_smith': mott_smith,
     'maxwellian': maxwellian,
     'drifting_maxwellian': drifting_maxwellian,
 }
