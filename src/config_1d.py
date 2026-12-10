@@ -51,6 +51,16 @@ SIMULATION_PARAMS = {
     # choice (uniform vs per-group a_plus) barely mattered, so it was hardcoded
     # to uniform in KT_central2 and the knob removed.
     'analytic_fit': True,
+    # With analytic_fit: solve every cell's maxent Newton in one compiled call
+    # (physics/maxent_batch.fit_cells_analytic, ~100x the per-group Python
+    # solver). Cold starts seed from the Maxwellian instead of CVXPY.
+    'batched_fit': True,
+    # Collision operator: 'mc' = sample grids + collide() (Monte Carlo);
+    # 'surrogate' = pair-polynomial model (physics/collide_surrogate), trained
+    # by collision_table/shock_pair for ONE partition, so it needs
+    # AMR['fixed_partition_cuts'] to reproduce that partition.
+    'collision_model': 'mc',
+    'surrogate_model': None,
     # KT central-scheme minmod limiter parameter. theta=1 is most
     # dissipative (TVD), theta=2 is least dissipative (still TVD for the
     # generalized minmod). Lower theta -> smoother, higher -> sharper.
@@ -164,6 +174,11 @@ AMR = {
     'split_axes':               [0],
     # Number of uniform root bisections before the main loop.
     'initial_splits':           2,
+    # Fixed partition, no runtime AMR: vx cuts to make at startup (must include
+    # the initial_splits / force_zero_split edges). None = runtime AMR as usual.
+    # Ma3 settles on these 7 groups by step 51 (identical in every run):
+    #   [-2.375, 0.0, 0.75, 2.3125, 3.875, 5.4375]
+    'fixed_partition_cuts':     None,
 }
 
 # Master sample grid for the AMR signal machinery (NOT for collide samples).

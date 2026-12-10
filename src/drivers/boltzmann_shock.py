@@ -5,9 +5,11 @@ from ..shock_helper import calc_flux_analytical, calc_flux_int
 from ..shock_helper import cell_stress_heatflux
 from ..physics.grid import calculate_velocity_grid
 from ..physics.collide import collide
+from ..physics.maxent_batch import fit_cells_analytic, cell_diagnostics
+from ..physics.collide_surrogate import load_model, model_args, surrogate_rates
 from ..config_1d import (CONSTANTS, FREESTREAM_PARAMS, PHYS_SPACE,
                           VELOCITY_SPACE, SIMULATION_PARAMS, AMR, MASTER_GRID,
-                          CONVERGENCE)
+                          CONVERGENCE, THRESHOLDS)
 from ..amr import VelocityGroup, fit_maxent_weights
 from ..amr.shock_amr import (bounds_list_from_leaves, apply_splits,
                               apply_coarsens)
@@ -18,6 +20,39 @@ import time, sys, cProfile, io, pstats, csv, os
 from numba import types
 from scipy.stats import qmc
 from matplotlib import pyplot as plt
+
+
+def _print_timing(tim, n_jobs, numXj, skip=5):
+    """Mean per-step wall-time breakdown, skipping the first `skip` (JIT) steps."""
+    rows = tim[skip:]
+    m = lambda k: float(np.mean([r.get(k, 0.0) for r in rows]))
+    tot = m('total')
+    print(f'\n=== TIMING: {len(rows)} steps (first {skip} skipped), numXj={numXj}, '
+          f'n_jobs={n_jobs}, groups {rows[0]["groups"]}->{rows[-1]["groups"]} ===')
+    print(f'{"phase":42s}{"ms/step":>10s}{"% step":>9s}')
+    named = [
+        ('bc (boundary conditions)',            'bc'),
+        ('AMR: per-leaf refit + KL signals',    'amr_fit'),
+        ('AMR: apply splits/coarsens + reshape','amr_split'),
+        ('batched maxent Newton (all cells)',   'fit_batch'),
+        ('PARALLEL BLOCK (fit+collide+flux per cell)', 'parallel'),
+        ('unpack per-cell results',             'unpack'),
+        ('transport (KT_central2_v2) + update', 'transport'),
+        ('I/O + convergence check',             'io'),
+    ]
+    for lab, k in named:
+        print(f'{lab:42s}{1e3*m(k):10.1f}{100*m(k)/tot:8.1f}%')
+    print(f'{"TOTAL":42s}{1e3*tot:10.1f}{100.0:8.1f}%')
+    print('  inside the parallel block, summed over cells (CPU-time, not wall):')
+    cs = {k: m(k) for k in ('c_fit', 'c_coll', 'c_flux', 'c_diag')}
+    csum = sum(cs.values())
+    ideal = csum / max(1, min(n_jobs, numXj))
+    for lab, k in [('maxent fit + sample grid', 'c_fit'), ('collide()', 'c_coll'),
+                   ('calc_flux_analytical', 'c_flux'), ('Tx/stress/heat-flux diagnostics', 'c_diag')]:
+        print(f'    {lab:38s}{1e3*cs[k]:10.1f}{100*cs[k]/csum:8.1f}% of cell time')
+    print(f'    cell-time sum {1e3*csum:.1f} ms; ideal wall at {min(n_jobs, numXj)} workers '
+          f'{1e3*ideal:.1f} ms vs measured block {1e3*m("parallel"):.1f} ms '
+          f'=> dispatch/IPC/contention {1e3*(m("parallel")-ideal):.1f} ms', flush=True)
 
 
 def run_simulation():
@@ -240,6 +275,25 @@ def run_simulation():
                 leaf.split_at(0.0, dim=0)
                 break
 
+    # Fixed partition: cut the tree at every listed vx and switch runtime AMR
+    # off, so the groups never change (what a surrogate trained on one
+    # partition needs). The cuts must include the ones made above.
+    # MGME_FIXED_CUTS="c1,c2,..." overrides the config for a run.
+    FIXED_CUTS = AMR.get('fixed_partition_cuts')
+    if os.environ.get('MGME_FIXED_CUTS'):
+        FIXED_CUTS = [float(c) for c in os.environ['MGME_FIXED_CUTS'].split(',')]
+    if FIXED_CUTS is not None:
+        for cut in sorted(FIXED_CUTS):
+            for leaf in root.get_leaves():
+                if leaf.split_at(cut, dim=0):
+                    break
+        edges = sorted({b for leaf in root.get_leaves()
+                        for b in (leaf.xbounds[0], leaf.xbounds[1])})
+        want = sorted({CX_LB, CX_UB, *FIXED_CUTS})
+        if len(edges) != len(want) or not np.allclose(edges, want, rtol=0, atol=1e-12):
+            raise ValueError(f'fixed_partition_cuts {sorted(FIXED_CUTS)} do not '
+                             f'cover the initial splits: leaf edges are {edges}')
+
     # Build leaf-bounds → grid-index slices for ic(), which expects integer
     # index ranges. Boundary leaves whose upper bound matches the grid wall
     # need to be promoted to the full count (searchsorted returns the
@@ -301,15 +355,33 @@ def run_simulation():
     k1_c_prev = np.zeros((numXj, num_groups, 5))
     pr = cProfile.Profile()
 
-    def step(i, U_i, bounds_list, num_groups, CX_LB, CX_UB, CY_LB, CY_UB, CZ_LB, CZ_UB, key_type, sigma_coeff_hat, omega, alpha, lam_cache_i):
+    def step(i, U_i, bounds_list, num_groups, CX_LB, CX_UB, CY_LB, CY_UB, CZ_LB, CZ_UB, key_type, sigma_coeff_hat, omega, alpha, lam_cache_i, do_diag,
+             lam_fit_i=None, fit_ok_i=None):
+        _t0 = time.perf_counter()
         # Calculate weights through optimization.
-        weights, num_valid_samples, lam_out, x_s, y_s, z_s, offsets = generate_regular_samples(i, U_i, num_groups, bounds_list, lam_cache_i, n_sigma=SIMULATION_PARAMS['n_sigma'], n_fine=SIMULATION_PARAMS['n_fine'], analytic_fit=SIMULATION_PARAMS['analytic_fit'])
+        weights, num_valid_samples, lam_out, x_s, y_s, z_s, offsets = generate_regular_samples(i, U_i, num_groups, bounds_list, lam_cache_i, n_sigma=SIMULATION_PARAMS['n_sigma'], n_fine=SIMULATION_PARAMS['n_fine'], analytic_fit=SIMULATION_PARAMS['analytic_fit'],
+                                                                                              lam_fit=lam_fit_i, fit_ok=fit_ok_i)
 
+        _t1 = time.perf_counter()
         # Advance the collision and flux forward.
         coll = collide(x_s, y_s, z_s, weights, num_valid_samples, bounds_list, num_groups, \
                         n_coll, CX_LB, CX_UB, CY_LB, CY_UB, CZ_LB, CZ_UB, key_type, sigma_coeff_hat, omega, alpha)
+        _t2 = time.perf_counter()
         # flux = calc_flux_int(num_groups, weights, offsets, x_s, y_s, z_s)
-        flux = calc_flux_analytical(lam_cache_i, bounds_list, num_groups, U_i)
+        # Flux from THIS step's fit (lam_out), not lam_cache_i (last step's):
+        # only the current lam reproduces U_i's moments, which is what makes
+        # the analytic flux consistent with the transported state. lam[0] is
+        # ignored (A comes from U_i[g,0]); a group whose fit failed this step
+        # has lam_out = 0 and contributes no flux.
+        flux = calc_flux_analytical(lam_out, bounds_list, num_groups, U_i)
+        _t3 = time.perf_counter()
+
+        # Tx / tau / q are output-only diagnostics (nothing in the step reads
+        # them) and were ~21% of cell time, so compute them only on dump steps.
+        if not do_diag:
+            _t4 = time.perf_counter()
+            return i, coll, flux, lam_out, 0.0, np.zeros((3, 3)), np.zeros(3), \
+                (_t1 - _t0, _t2 - _t1, _t3 - _t2, _t4 - _t3)
 
         second_moment_x = 0.0
         rho  = np.sum(U_i[:, 0])          # cell total density
@@ -325,9 +397,14 @@ def run_simulation():
 
         tau, q, _ = cell_stress_heatflux(num_groups, weights, offsets, x_s, y_s, z_s)
 
-        return i, coll, flux, lam_out, Tx, tau, q
+        _t4 = time.perf_counter()
+        # Per-cell wall times (s): maxent fit+sampling, collide, flux, diagnostics.
+        return i, coll, flux, lam_out, Tx, tau, q, (_t1 - _t0, _t2 - _t1, _t3 - _t2, _t4 - _t3)
 
     n_iters = int(np.ceil(int(t_end / dt) / 100) * 100) + 1
+    # Steps between dumps of U/Tx/tau/q/bounds; also the convergence-check
+    # cadence, and the only steps on which step() computes Tx/tau/q.
+    OUTPUT_EVERY = 50
 
     # Convergence auto-stop: rolling history of the downstream T plateau (see
     # CONVERGENCE in config_1d). Runs can't be restarted, so we halt when T_down
@@ -335,7 +412,45 @@ def run_simulation():
     Tdown_hist = []
     th_hist = []        # per-snapshot shock thickness, for the thickness gate
 
+    # Optional timing breakdown. MGME_TIMING=1 prints a table at the end;
+    # MGME_MAXSTEPS stops early; MGME_NJOBS overrides the joblib worker count
+    # (1 = in-process, no IPC, no contention: the cleanest per-component split).
+    TIMING = os.environ.get('MGME_TIMING', '0') == '1'
+    MAXSTEPS = int(os.environ.get('MGME_MAXSTEPS', '0'))
+    N_JOBS = int(os.environ.get('MGME_NJOBS', '32'))
+    # Batched compiled maxent Newton (analytic_fit only). MGME_BATCHED_FIT=0
+    # restores the per-group Python solver for A/B.
+    BATCHED_FIT = (SIMULATION_PARAMS['analytic_fit']
+                   and SIMULATION_PARAMS.get('batched_fit', True)
+                   and os.environ.get('MGME_BATCHED_FIT', '1') != '0')
+    tim = []            # one dict per step
+
+    # Collision model: 'mc' (sample grids + collide()) or 'surrogate' (the
+    # pair-polynomial model of physics/collide_surrogate, trained for ONE fixed
+    # partition). MGME_COLLISION / MGME_SURROGATE override the config.
+    COLL_MODEL = os.environ.get('MGME_COLLISION', SIMULATION_PARAMS.get('collision_model', 'mc'))
+    SURROGATE = COLL_MODEL == 'surrogate'
+    n_clamp_total = 0
+    if SURROGATE:
+        sur_path = os.environ.get('MGME_SURROGATE', SIMULATION_PARAMS.get('surrogate_model'))
+        SM = load_model(sur_path)
+        if FIXED_CUTS is None or not BATCHED_FIT:
+            raise ValueError('collision_model=surrogate needs a fixed partition '
+                             '(fixed_partition_cuts) and batched_fit')
+        if SM['bounds'].shape != bounds_list.shape or not np.allclose(SM['bounds'], bounds_list):
+            raise ValueError(f'surrogate {sur_path} was trained on another partition')
+        for key, val in [('omega', omega), ('alpha', alpha), ('sigma_hat', sigma_coeff_hat),
+                         ('n_fine', SIMULATION_PARAMS['n_fine']),
+                         ('n_sigma', SIMULATION_PARAMS['n_sigma'])]:
+            if not np.isclose(float(SM[key]), float(val)):
+                raise ValueError(f'surrogate {sur_path}: {key}={float(SM[key])} but run has {val}')
+        SUR_ARGS = model_args(SM)
+        print(f'Collision model: surrogate {sur_path}', flush=True)
+
     for t in range(1, n_iters):
+        if MAXSTEPS and t > MAXSTEPS:
+            break
+        _P0 = time.perf_counter()
         # 1. Boundary conditions (use current U shape).
         # outflow_mode overridable at runtime via env MGME_OUTFLOW (A/B without
         # editing the committed config).
@@ -375,6 +490,7 @@ def run_simulation():
         else:  # 'zerograd'
             U[-1, :] = U[-2, :]
 
+        _P1 = time.perf_counter()
         # 2. AMR signal update + decisions, BEFORE collide. Tree's view
         # of the system is cell-summed moments; refit on master grid so
         # accumulate_kl has up-to-date leaf.w / leaf.lam to work with.
@@ -388,7 +504,8 @@ def run_simulation():
         leaves_list = root.get_leaves()
         cell_mu_norm = np.linalg.norm(U.sum(axis=1), axis=1)  # (numXj,)
         g_ema = AMR['rate_ema_gamma']
-        for g, leaf in enumerate(leaves_list):
+        # Fixed partition: no AMR signals, splits or coarsens.
+        for g, leaf in enumerate(leaves_list if FIXED_CUTS is None else ()):
             leaf.mu = U[:, g, :].sum(axis=0)
             result = fit_maxent_weights(leaf.mu, leaf.xbounds, leaf.ybounds,
                                         leaf.zbounds, leaf.lam)
@@ -413,9 +530,11 @@ def run_simulation():
             #       f'r_cellmax={r:.3e} '
             #       f'argmax_cell={int(per_cell_r.argmax()) if per_cell_r.size else -1}')
 
+        _P2 = time.perf_counter()
         n_leaves_before = U.shape[1]
-        U, lam_cache = apply_splits(root, U, lam_cache, AMR, t)
-        U, lam_cache = apply_coarsens(root, U, lam_cache, AMR, t)
+        if FIXED_CUTS is None:
+            U, lam_cache = apply_splits(root, U, lam_cache, AMR, t)
+            U, lam_cache = apply_coarsens(root, U, lam_cache, AMR, t)
 
         # 3. Refresh dynamic shape after AMR.
         leaves_list = root.get_leaves()
@@ -432,19 +551,57 @@ def run_simulation():
         k1_c = np.zeros((numXj, num_groups, 5))
         F1   = np.zeros((numXj, num_groups, 5))
 
-        # 4. Per-cell parallel collide + flux on the new partition.
-        with parallel_backend('loky', inner_max_num_threads=1):
-            step_dt = Parallel(n_jobs=32)(
+        _P3 = time.perf_counter()
+        dump = (t % OUTPUT_EVERY == 0)
+        # 3b. Maxent Newton for every (cell, group) in one compiled call; the
+        #     per-cell step then only builds sample grids for collide().
+        if BATCHED_FIT:
+            lam_fit, fit_ok = fit_cells_analytic(
+                U, lam_cache, bounds_list, THRESHOLDS['cell_rho_floor'],
+                SIMULATION_PARAMS['n_sigma'])
+        _P3b = time.perf_counter()
+        if SURROGATE:
+            # 4'. Surrogate collision rates for every cell in one call; flux
+            #     from this step's fit. Tx/tau/q on dump steps from the sample
+            #     grids' separable moments (cell_diagnostics), never built.
+            _c0 = time.perf_counter()
+            k1_c, n_clamp = surrogate_rates(U, fit_ok, *SUR_ARGS)
+            n_clamp_total += n_clamp
+            _c1 = time.perf_counter()
+            for i in range(numXj):
+                F1[i] = calc_flux_analytical(lam_fit[i], bounds_list, num_groups, U[i])
+            lam_cache = lam_fit
+            _c2 = time.perf_counter()
+            if dump:
+                Tx_hist, tau_hist, q_hist = cell_diagnostics(
+                    U, lam_fit, fit_ok, bounds_list, SIMULATION_PARAMS['n_sigma'],
+                    SIMULATION_PARAMS['n_fine'])
+            else:
+                Tx_hist  = np.zeros(numXj)
+                tau_hist = np.zeros((numXj, 3, 3))
+                q_hist   = np.zeros((numXj, 3))
+            cell_t = np.array([0.0, _c1 - _c0, _c2 - _c1, time.perf_counter() - _c2])
+            _P4 = time.perf_counter()
+            step_dt = ()
+        else:
+          # 4. Per-cell parallel collide + flux on the new partition.
+          with parallel_backend('loky', inner_max_num_threads=1):
+            step_dt = Parallel(n_jobs=N_JOBS)(
                 delayed(step)(i, U[i], bounds_list, num_groups, CX_LB, CX_UB, CY_LB, CY_UB, CZ_LB, CZ_UB, \
-                            key_type, sigma_coeff_hat, omega, alpha, lam_cache[i])
+                            key_type, sigma_coeff_hat, omega, alpha, lam_cache[i], dump,
+                            lam_fit[i] if BATCHED_FIT else None,
+                            fit_ok[i] if BATCHED_FIT else None)
                 for i in range(0, numXj)
             )
 
-        Tx_hist  = np.zeros(numXj)
-        tau_hist = np.zeros((numXj, 3, 3))
-        q_hist   = np.zeros((numXj, 3))
+          _P4 = time.perf_counter()
+          Tx_hist  = np.zeros(numXj)
+          tau_hist = np.zeros((numXj, 3, 3))
+          q_hist   = np.zeros((numXj, 3))
+          cell_t   = np.zeros(4)
 
-        for i, coll, flux, lam_out, Tx, tau, q in step_dt:
+        for i, coll, flux, lam_out, Tx, tau, q, ct in step_dt:
+            cell_t += ct
             k1_c[i, :, 0] = coll[0]
             k1_c[i, :, 1] = coll[1]
             k1_c[i, :, 2] = 0.0#coll[2]
@@ -461,6 +618,7 @@ def run_simulation():
         #    pinned by tests/test_kt_interface_equiv.py); it isolates the single
         #    interface flux so the spatially-adaptive partition work can splice
         #    overlay-remapped face states at a mismatched-partition seam.
+        _P5 = time.perf_counter()
         k1_f = KT_central2_v2(U, F1, numXj, num_groups, dt, dx, bounds_list, theta,
                               aplus_uniform, aplus_scale)
 
@@ -468,8 +626,9 @@ def run_simulation():
 
         # Carry k1_c forward for next step's AMR signal update.
         k1_c_prev = k1_c
+        _P6 = time.perf_counter()
 
-        if t % 50 == 0:
+        if dump:
             f1 = os.path.join(outdir, 'U{}.npy'.format(t + 0))
             with open(f1, 'wb') as file:
                 np.save(file, U)
@@ -478,7 +637,8 @@ def run_simulation():
             with open(f2, 'wb') as file:
                 np.save(file, Tx_hist)
             print(t * dt, t + 0, f'num_groups={num_groups}',
-                  f'(domain E={float(U[..., 4].sum()):.2f})', flush=True)
+                  f'(domain E={float(U[..., 4].sum()):.2f})'
+                  + (f' surrogate clamps={n_clamp_total}' if SURROGATE else ''), flush=True)
 
             f3 = os.path.join(outdir, 'tau{}.npy'.format(t + 0))
             with open(f3, 'wb') as file:
@@ -549,6 +709,18 @@ def run_simulation():
                         print(f'*** CONVERGED at step {t} (t={t*dt:.2f}): '
                               f'metric={metric} ***', flush=True)
                         break
+
+        if TIMING:
+            _P7 = time.perf_counter()
+            tim.append(dict(
+                groups=num_groups,
+                bc=_P1 - _P0, amr_fit=_P2 - _P1, amr_split=_P3 - _P2,
+                fit_batch=_P3b - _P3, parallel=_P4 - _P3b, unpack=_P5 - _P4 - 0.0,
+                transport=_P6 - _P5, io=_P7 - _P6, total=_P7 - _P0,
+                c_fit=cell_t[0], c_coll=cell_t[1], c_flux=cell_t[2], c_diag=cell_t[3]))
+
+    if TIMING and len(tim) > 10:
+        _print_timing(tim, N_JOBS, numXj)
 
 if __name__ == '__main__':
     run_simulation()

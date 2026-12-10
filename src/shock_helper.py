@@ -527,7 +527,18 @@ def solve_group_cvxpy(x_sample, y_sample, z_sample, U_i, flux_limit=10.0):
         return False, None, np.zeros(5)
 
 def generate_regular_samples(p, U_i, num_groups, bounds_list, lam_cache_i, n_sigma=4.0, n_fine=31,
-                             analytic_fit=False):
+                             analytic_fit=False, lam_fit=None, fit_ok=None):
+    """Per-group maxent fit + sample grid for one cell.
+
+    lam_fit / fit_ok: this cell's rows of maxent_batch.fit_cells_analytic,
+    which has already applied the gates below and run the analytic Newton for
+    every cell in one compiled call. When given (analytic_fit only), this
+    function just builds each fitted group's sample grid and renormalises
+    lam[0] onto it.
+    """
+    if lam_fit is not None:
+        return _samples_from_fit(U_i, num_groups, bounds_list, lam_fit, fit_ok,
+                                 n_sigma, n_fine)
     num_valid_samples = np.zeros(num_groups, dtype=np.int64)
     n_x = 5
     n_y = 5
@@ -668,6 +679,42 @@ def generate_regular_samples(p, U_i, num_groups, bounds_list, lam_cache_i, n_sig
             weights[start_idx:end_idx] = 0.0
             lam_out[i] = np.zeros(5)
 
+    return (weights, num_valid_samples, lam_out, x_sample, y_sample, z_sample, offsets)
+
+def _samples_from_fit(U_i, num_groups, bounds_list, lam_fit, fit_ok, n_sigma, n_fine):
+    """Sample-grid half of generate_regular_samples' analytic_fit branch, for
+    lams already solved by fit_cells_analytic (same outputs, same lam[0]
+    renormalisation onto the grid)."""
+    num_valid_samples = np.zeros(num_groups, dtype=np.int64)
+    lam_out = np.zeros((num_groups, 5))
+    weights = np.zeros(n_fine**3 * num_groups)
+    offsets = np.arange(num_groups + 1) * n_fine**3
+    x_sample = np.zeros(n_fine**3 * num_groups)
+    y_sample = np.zeros(n_fine**3 * num_groups)
+    z_sample = np.zeros(n_fine**3 * num_groups)
+    for i in range(num_groups):
+        if not fit_ok[i]:
+            continue
+        window = clipped_sample_window(U_i[i], bounds_list[i], n_sigma)
+        if window is None:          # fit_cells_analytic applies the same gate
+            continue
+        lam = lam_fit[i].copy()
+        x_slice, y_slice, z_slice = sample_nodes(window, n_fine)
+        with np.errstate(over='ignore', invalid='ignore'):
+            w_shape = np.exp(lam[1]*x_slice + lam[2]*y_slice + lam[3]*z_slice +
+                             lam[4]*(x_slice**2 + y_slice**2 + z_slice**2))
+            ssum = np.sum(w_shape)
+        if not (np.isfinite(ssum) and ssum > 0.0):
+            continue
+        lam[0] = np.log(U_i[i, 0]) - np.log(ssum)
+        s, e = int(offsets[i]), int(offsets[i+1])
+        solution = np.exp(lam[0]) * w_shape
+        weights[s:e] = solution
+        num_valid_samples[i] = np.sum(solution > 1e-12)
+        lam_out[i] = lam
+        x_sample[s:e] = x_slice
+        y_sample[s:e] = y_slice
+        z_sample[s:e] = z_slice
     return (weights, num_valid_samples, lam_out, x_sample, y_sample, z_sample, offsets)
 
 def cell_stress_heatflux(num_groups, weights, offsets, x_s, y_s, z_s):
