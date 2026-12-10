@@ -5,10 +5,11 @@ from ..shock_helper import calc_flux_analytical, calc_flux_int
 from ..shock_helper import cell_stress_heatflux
 from ..physics.grid import calculate_velocity_grid
 from ..physics.collide import collide
-from ..physics.maxent_batch import fit_cells_analytic
+from ..physics.maxent_batch import fit_cells_analytic, cell_diagnostics
+from ..physics.collide_surrogate import load_model, model_args, surrogate_rates
 from ..config_1d import (CONSTANTS, FREESTREAM_PARAMS, PHYS_SPACE,
                           VELOCITY_SPACE, SIMULATION_PARAMS, AMR, MASTER_GRID,
-                          THRESHOLDS, CONVERGENCE)
+                          CONVERGENCE, THRESHOLDS)
 from ..amr import VelocityGroup, fit_maxent_weights
 from ..amr.shock_amr import (bounds_list_from_leaves, apply_splits,
                               apply_coarsens)
@@ -152,8 +153,8 @@ def run_simulation():
     # cells sit on the pure freestream/RH states (not mid-ramp). Widened from
     # +/-5 to +/-10: the blended ramp is not a consistent shock state, so the
     # solver must relax it during startup; a narrower ramp gives sharper startup
-    # fluxes that, at finer dx (num_xj high), push groups past T_CAP into
-    # runaway-hot realizability collapses. Wider ramp halves the startup gradient.
+    # fluxes that, at finer dx (num_xj high), drive tail groups runaway-hot.
+    # Wider ramp halves the startup gradient.
     transition_start = -10
     transition_end = 10
     ramp_length = transition_end - transition_start
@@ -274,6 +275,25 @@ def run_simulation():
                 leaf.split_at(0.0, dim=0)
                 break
 
+    # Fixed partition: cut the tree at every listed vx and switch runtime AMR
+    # off, so the groups never change (what a surrogate trained on one
+    # partition needs). The cuts must include the ones made above.
+    # MGME_FIXED_CUTS="c1,c2,..." overrides the config for a run.
+    FIXED_CUTS = AMR.get('fixed_partition_cuts')
+    if os.environ.get('MGME_FIXED_CUTS'):
+        FIXED_CUTS = [float(c) for c in os.environ['MGME_FIXED_CUTS'].split(',')]
+    if FIXED_CUTS is not None:
+        for cut in sorted(FIXED_CUTS):
+            for leaf in root.get_leaves():
+                if leaf.split_at(cut, dim=0):
+                    break
+        edges = sorted({b for leaf in root.get_leaves()
+                        for b in (leaf.xbounds[0], leaf.xbounds[1])})
+        want = sorted({CX_LB, CX_UB, *FIXED_CUTS})
+        if len(edges) != len(want) or not np.allclose(edges, want, rtol=0, atol=1e-12):
+            raise ValueError(f'fixed_partition_cuts {sorted(FIXED_CUTS)} do not '
+                             f'cover the initial splits: leaf edges are {edges}')
+
     # Build leaf-bounds → grid-index slices for ic(), which expects integer
     # index ranges. Boundary leaves whose upper bound matches the grid wall
     # need to be promoted to the full count (searchsorted returns the
@@ -386,26 +406,6 @@ def run_simulation():
     # cadence, and the only steps on which step() computes Tx/tau/q.
     OUTPUT_EVERY = 50
 
-    # Realizability limiter: lowest translational T a (cell, group) is allowed
-    # to carry after the Euler update. Groups below this are projected back by
-    # raising e (mass + momentum untouched). Cumulative repair is tracked so we
-    # can confirm it stays negligible vs. domain totals.
-    REAL_T_FLOOR = 1e-8
-    # Upper realizability bound. The disc>=0 limiter only guards NEGATIVE
-    # effective T; a tail group that collide loads with a far-out-of-box
-    # scattered velocity (unclamped deposit) gets a mean OUTSIDE its box and a
-    # huge +T -> Newton can't fit it -> flux frozen -> a_plus (box-bounded)
-    # under-dissipates it -> forward-Euler blows it up (saw cell-E -> 1e5,
-    # domain E -> 2e6). No truncated state with all mass in the velocity box
-    # can have effective T above ~(half the box span)^2, so cap there: any
-    # group past it is a runaway and is collapsed to rest like a starved one.
-    T_CAP = ((CX_UB - CX_LB) / 2.0) ** 2
-    rl_dener   = 0.0    # cumulative energy added by the (bounded) e-floor
-    rl_dmass   = 0.0    # cumulative mass adjustment from clamping n<0
-    rl_eener   = 0.0    # cumulative energy change from collapsing starved groups
-    rl_pshrink = 0.0    # cumulative |p| removed by the conservative momentum shrink
-    rl_hot     = 0.0    # cumulative energy removed by collapsing runaway-hot groups
-
     # Convergence auto-stop: rolling history of the downstream T plateau (see
     # CONVERGENCE in config_1d). Runs can't be restarted, so we halt when T_down
     # stops evolving rather than at a fixed t_end.
@@ -424,6 +424,28 @@ def run_simulation():
                    and SIMULATION_PARAMS.get('batched_fit', True)
                    and os.environ.get('MGME_BATCHED_FIT', '1') != '0')
     tim = []            # one dict per step
+
+    # Collision model: 'mc' (sample grids + collide()) or 'surrogate' (the
+    # pair-polynomial model of physics/collide_surrogate, trained for ONE fixed
+    # partition). MGME_COLLISION / MGME_SURROGATE override the config.
+    COLL_MODEL = os.environ.get('MGME_COLLISION', SIMULATION_PARAMS.get('collision_model', 'mc'))
+    SURROGATE = COLL_MODEL == 'surrogate'
+    n_clamp_total = 0
+    if SURROGATE:
+        sur_path = os.environ.get('MGME_SURROGATE', SIMULATION_PARAMS.get('surrogate_model'))
+        SM = load_model(sur_path)
+        if FIXED_CUTS is None or not BATCHED_FIT:
+            raise ValueError('collision_model=surrogate needs a fixed partition '
+                             '(fixed_partition_cuts) and batched_fit')
+        if SM['bounds'].shape != bounds_list.shape or not np.allclose(SM['bounds'], bounds_list):
+            raise ValueError(f'surrogate {sur_path} was trained on another partition')
+        for key, val in [('omega', omega), ('alpha', alpha), ('sigma_hat', sigma_coeff_hat),
+                         ('n_fine', SIMULATION_PARAMS['n_fine']),
+                         ('n_sigma', SIMULATION_PARAMS['n_sigma'])]:
+            if not np.isclose(float(SM[key]), float(val)):
+                raise ValueError(f'surrogate {sur_path}: {key}={float(SM[key])} but run has {val}')
+        SUR_ARGS = model_args(SM)
+        print(f'Collision model: surrogate {sur_path}', flush=True)
 
     for t in range(1, n_iters):
         if MAXSTEPS and t > MAXSTEPS:
@@ -482,7 +504,8 @@ def run_simulation():
         leaves_list = root.get_leaves()
         cell_mu_norm = np.linalg.norm(U.sum(axis=1), axis=1)  # (numXj,)
         g_ema = AMR['rate_ema_gamma']
-        for g, leaf in enumerate(leaves_list):
+        # Fixed partition: no AMR signals, splits or coarsens.
+        for g, leaf in enumerate(leaves_list if FIXED_CUTS is None else ()):
             leaf.mu = U[:, g, :].sum(axis=0)
             result = fit_maxent_weights(leaf.mu, leaf.xbounds, leaf.ybounds,
                                         leaf.zbounds, leaf.lam)
@@ -509,8 +532,9 @@ def run_simulation():
 
         _P2 = time.perf_counter()
         n_leaves_before = U.shape[1]
-        U, lam_cache = apply_splits(root, U, lam_cache, AMR, t)
-        U, lam_cache = apply_coarsens(root, U, lam_cache, AMR, t)
+        if FIXED_CUTS is None:
+            U, lam_cache = apply_splits(root, U, lam_cache, AMR, t)
+            U, lam_cache = apply_coarsens(root, U, lam_cache, AMR, t)
 
         # 3. Refresh dynamic shape after AMR.
         leaves_list = root.get_leaves()
@@ -536,8 +560,32 @@ def run_simulation():
                 U, lam_cache, bounds_list, THRESHOLDS['cell_rho_floor'],
                 SIMULATION_PARAMS['n_sigma'])
         _P3b = time.perf_counter()
-        # 4. Per-cell parallel collide + flux on the new partition.
-        with parallel_backend('loky', inner_max_num_threads=1):
+        if SURROGATE:
+            # 4'. Surrogate collision rates for every cell in one call; flux
+            #     from this step's fit. Tx/tau/q on dump steps from the sample
+            #     grids' separable moments (cell_diagnostics), never built.
+            _c0 = time.perf_counter()
+            k1_c, n_clamp = surrogate_rates(U, fit_ok, *SUR_ARGS)
+            n_clamp_total += n_clamp
+            _c1 = time.perf_counter()
+            for i in range(numXj):
+                F1[i] = calc_flux_analytical(lam_fit[i], bounds_list, num_groups, U[i])
+            lam_cache = lam_fit
+            _c2 = time.perf_counter()
+            if dump:
+                Tx_hist, tau_hist, q_hist = cell_diagnostics(
+                    U, lam_fit, fit_ok, bounds_list, SIMULATION_PARAMS['n_sigma'],
+                    SIMULATION_PARAMS['n_fine'])
+            else:
+                Tx_hist  = np.zeros(numXj)
+                tau_hist = np.zeros((numXj, 3, 3))
+                q_hist   = np.zeros((numXj, 3))
+            cell_t = np.array([0.0, _c1 - _c0, _c2 - _c1, time.perf_counter() - _c2])
+            _P4 = time.perf_counter()
+            step_dt = ()
+        else:
+          # 4. Per-cell parallel collide + flux on the new partition.
+          with parallel_backend('loky', inner_max_num_threads=1):
             step_dt = Parallel(n_jobs=N_JOBS)(
                 delayed(step)(i, U[i], bounds_list, num_groups, CX_LB, CX_UB, CY_LB, CY_UB, CZ_LB, CZ_UB, \
                             key_type, sigma_coeff_hat, omega, alpha, lam_cache[i], dump,
@@ -546,11 +594,11 @@ def run_simulation():
                 for i in range(0, numXj)
             )
 
-        _P4 = time.perf_counter()
-        Tx_hist  = np.zeros(numXj)
-        tau_hist = np.zeros((numXj, 3, 3))
-        q_hist   = np.zeros((numXj, 3))
-        cell_t   = np.zeros(4)
+          _P4 = time.perf_counter()
+          Tx_hist  = np.zeros(numXj)
+          tau_hist = np.zeros((numXj, 3, 3))
+          q_hist   = np.zeros((numXj, 3))
+          cell_t   = np.zeros(4)
 
         for i, coll, flux, lam_out, Tx, tau, q, ct in step_dt:
             cell_t += ct
@@ -576,71 +624,6 @@ def run_simulation():
 
         U += (k1_f + k1_c) * dt
 
-        # --- Realizability limiter (conservative) ----------------------
-        # Forward-Euler can push a (cell, group) out of the realizable set
-        # e*n - |p|^2 >= 0 (negative effective T), which corrupts the cell
-        # temperature and spreads on fine partitions. The earlier "raise e to
-        # the boundary" repair was NON-conservative and self-amplifying: adding
-        # thermal energy grows velocities -> more violations -> more injection
-        # -> runaway (blew domain E to 1e9). Instead project CONSERVATIVELY:
-        #   (1) sub-floor / negative-density groups carry only noise -> collapse
-        #       to a rest state at the floor T (keep n for mass; drop p; e->floor).
-        #   (2) real groups: floor e to the (tiny) thermal minimum, then SHRINK
-        #       |p| onto the realizable boundary holding (n, e) fixed. Shrinking
-        #       directed momentum can only REMOVE spurious KE, so it cannot
-        #       inject energy or run away.
-        # Either way the *stored* state stays realizable -- which guarding only
-        # the fit (generate_regular_samples) never achieved.
-        rho_floor = THRESHOLDS['cell_rho_floor']
-        n_u = U[..., 0]
-        # (1) sub-floor / negative density -> rest state at floor T
-        starved = n_u < rho_floor
-        if starved.any():
-            n_s = np.maximum(n_u[starved], 0.0)
-            rl_dmass += float((n_s - n_u[starved]).sum())
-            rl_eener += float((1.5 * n_s * REAL_T_FLOOR - U[..., 4][starved]).sum())
-            U[..., 0][starved] = n_s
-            U[..., 1][starved] = 0.0
-            U[..., 2][starved] = 0.0
-            U[..., 3][starved] = 0.0
-            U[..., 4][starved] = 1.5 * n_s * REAL_T_FLOOR
-        # (1b) runaway-hot groups -> collapse to rest like starved. Catches the
-        # box-inconsistent blowup the disc>=0 test misses (huge +T, not -T):
-        # T_eff = 2/3*(e/n - |p|^2/n^2) > T_CAP means a non-physical state that
-        # the fit cannot represent and forward-Euler will amplify. Collapse
-        # keeps mass (n), drops directed p, floors e -> removes the spurious
-        # energy before it spreads. Non-conservative by design (that energy is
-        # itself spurious), tracked in rl_hot.
-        n_u  = U[..., 0]
-        real = n_u >= rho_floor
-        with np.errstate(divide='ignore', invalid='ignore'):
-            T_eff = (2.0 / 3.0) * (U[..., 4] / n_u
-                                   - (U[..., 1]**2 + U[..., 2]**2 + U[..., 3]**2) / n_u**2)
-        hot = real & np.isfinite(T_eff) & (T_eff > T_CAP)
-        if hot.any():
-            rl_hot += float((U[..., 4][hot] - 1.5 * n_u[hot] * REAL_T_FLOOR).sum())
-            U[..., 1][hot] = 0.0
-            U[..., 2][hot] = 0.0
-            U[..., 3][hot] = 0.0
-            U[..., 4][hot] = 1.5 * n_u[hot] * REAL_T_FLOOR
-        # (2) real groups: bounded energy floor, then conservative |p| shrink
-        n_u     = U[..., 0]
-        real    = n_u >= rho_floor
-        e_floor = 1.5 * n_u * REAL_T_FLOOR
-        lowE    = real & (U[..., 4] < e_floor)
-        if lowE.any():
-            rl_dener += float((e_floor[lowE] - U[..., 4][lowE]).sum())
-            U[..., 4] = np.where(lowE, e_floor, U[..., 4])
-        p2     = U[..., 1]**2 + U[..., 2]**2 + U[..., 3]**2
-        p2_max = n_u * (U[..., 4] - 1.5 * n_u * REAL_T_FLOOR)     # |p|^2 for T>=T_floor
-        bad    = real & (p2 > p2_max) & (p2 > 0.0)
-        if bad.any():
-            s_full = np.where(bad, np.sqrt(np.maximum(p2_max, 0.0) / np.where(p2 > 0.0, p2, 1.0)), 1.0)
-            rl_pshrink += float((np.sqrt(p2[bad]) * (1.0 - s_full[bad])).sum())
-            U[..., 1] = U[..., 1] * s_full
-            U[..., 2] = U[..., 2] * s_full
-            U[..., 3] = U[..., 3] * s_full
-
         # Carry k1_c forward for next step's AMR signal update.
         k1_c_prev = k1_c
         _P6 = time.perf_counter()
@@ -654,10 +637,8 @@ def run_simulation():
             with open(f2, 'wb') as file:
                 np.save(file, Tx_hist)
             print(t * dt, t + 0, f'num_groups={num_groups}',
-                  f'| realizability repair (cum): +E_floor={rl_dener:.3e} '
-                  f'p_shrunk={rl_pshrink:.3e} starve_dE={rl_eener:.3e} '
-                  f'hot_dE={rl_hot:.3e} '
-                  f'(domain E={float(U[..., 4].sum()):.2f})', flush=True)
+                  f'(domain E={float(U[..., 4].sum()):.2f})'
+                  + (f' surrogate clamps={n_clamp_total}' if SURROGATE else ''), flush=True)
 
             f3 = os.path.join(outdir, 'tau{}.npy'.format(t + 0))
             with open(f3, 'wb') as file:

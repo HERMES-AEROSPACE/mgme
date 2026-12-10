@@ -116,3 +116,23 @@ def test_solve5_matches_numpy():
         np.testing.assert_allclose(x, np.linalg.solve(H, g), rtol=1e-8, atol=1e-10)
     assert not _solve5(np.zeros((5, 5)), np.ones(5), np.empty(5),
                        np.empty((5, 5)), np.empty(5, np.int64))
+
+
+def test_cell_diagnostics_match_sample_grid():
+    """Separable compiled Tx/tau/q == the driver's per-cell sample-grid version."""
+    from src.physics.maxent_batch import cell_diagnostics
+    from src.shock_helper import cell_stress_heatflux
+    U = _states(seed=5, n_cells=6)
+    G = len(BOUNDS)
+    lam, ok = fit_cells_analytic(U, np.zeros_like(U), BOUNDS, RHO_FLOOR, N_SIGMA)
+    Tx, tau, q = cell_diagnostics(U, lam, ok, BOUNDS, N_SIGMA, N_FINE)
+    for i in range(U.shape[0]):
+        w, _, _, xs, ys, zs, off = generate_regular_samples(
+            i, U[i], G, BOUNDS, lam[i], n_sigma=N_SIGMA, n_fine=N_FINE,
+            analytic_fit=True, lam_fit=lam[i], fit_ok=ok[i])
+        rho = U[i, :, 0].sum()
+        ux = U[i, :, 1].sum() / rho
+        tau0, q0, _ = cell_stress_heatflux(G, w, off, xs, ys, zs)
+        assert np.isclose(Tx[i], np.sum(xs**2 * w) / rho - ux**2, rtol=1e-10, atol=1e-12)
+        np.testing.assert_allclose(tau[i], tau0, rtol=1e-9, atol=1e-11)
+        np.testing.assert_allclose(q[i], q0, rtol=1e-9, atol=1e-11)

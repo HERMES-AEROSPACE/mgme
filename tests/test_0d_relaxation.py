@@ -471,6 +471,23 @@ def test_bkw_marginal_matches_the_3d_form():
                 IC.bkw_marginal_x(np.array([vx]), t)[0], rel=1e-6)
 
 
+def test_beam_marginals_match_their_3d_forms():
+    """Same guard as above for the two anisotropic ICs' marginals.
+
+    heat_flux is the one that can go wrong quietly: its beams carry different
+    betas, so the marginal is NOT the slice rescaled and a copied formula would
+    still integrate to 1 while weighting the two beams as (beta/pi)^1.5 instead
+    of sqrt(beta/pi).
+    """
+    v = np.linspace(-8, 8, 321)
+    Y, Z = np.meshgrid(v, v, indexing='ij')
+    for f3, fm in ((IC.bimodal, IC.bimodal_marginal_x),
+                   (IC.heat_flux, IC.heat_flux_marginal_x)):
+        for vx in (0.0, 0.5, -1.3):
+            num = np.trapezoid(np.trapezoid(f3(vx, Y, Z), v), v)
+            assert num == pytest.approx(fm(np.array([vx]))[0], rel=1e-6)
+
+
 def test_initial_condition_registry():
     f = IC.get_initial_condition('bimodal', u=2.0)
     assert f(2.0, 0.0, 0.0) > f(0.0, 0.0, 0.0), 'u override must take effect'

@@ -290,3 +290,101 @@ def fit_cells_analytic(U, lam_prev, bounds, rho_floor, n_sigma,
             else:
                 lam[i, gi, :] = 0.0
     return lam, ok
+
+
+@njit(cache=True)
+def _group_grid(U, bd, lam, n_sigma, n_fine, gx, gy, gz, ex, ey, ez):
+    """Sample nodes and separable weight factors of one group's grid, exactly
+    as shock_helper._samples_from_fit builds them (clipped_sample_window +
+    midpoints, lam[0] renormalised to U[0] over the nodes). Fills gx/gy/gz and
+    ex/ey/ez so that w[i,j,k] = ex[i]*ey[j]*ez[k]; returns False if the
+    weight sum is not finite and positive (the group then has no samples)."""
+    n = U[0]
+    ux = U[1] / n; uy = U[2] / n; uz = U[3] / n
+    T = max(2.0 * (U[4] / n - ux ** 2 - uy ** 2 - uz ** 2) / 3.0, 1e-10)
+    vth = math.sqrt(T)
+    lo = np.empty(3); hi = np.empty(3)
+    u = (ux, uy, uz)
+    for d in range(3):
+        lo[d] = max(u[d] - n_sigma * vth, bd[2 * d])
+        hi[d] = min(u[d] + n_sigma * vth, bd[2 * d + 1])
+    for k in range(n_fine):
+        gx[k] = lo[0] + (hi[0] - lo[0]) / n_fine * (k + 0.5)
+        gy[k] = lo[1] + (hi[1] - lo[1]) / n_fine * (k + 0.5)
+        gz[k] = lo[2] + (hi[2] - lo[2]) / n_fine * (k + 0.5)
+        ex[k] = math.exp(lam[1] * gx[k] + lam[4] * gx[k] * gx[k])
+        ey[k] = math.exp(lam[2] * gy[k] + lam[4] * gy[k] * gy[k])
+        ez[k] = math.exp(lam[3] * gz[k] + lam[4] * gz[k] * gz[k])
+    ssum = ex.sum() * ey.sum() * ez.sum()
+    if not (np.isfinite(ssum) and ssum > 0.0):
+        return False
+    s = n / ssum                       # exp(lam[0]) on this grid
+    for k in range(n_fine):
+        ex[k] *= s
+    return True
+
+
+@njit(cache=True)
+def _axis_sums(g, e, u, out):
+    """out[k] = sum_a e[a] (g[a]-u)^k, k = 0..3."""
+    for k in range(4):
+        out[k] = 0.0
+    for a in range(g.shape[0]):
+        c = g[a] - u
+        out[0] += e[a]; out[1] += e[a] * c; out[2] += e[a] * c * c; out[3] += e[a] * c * c * c
+
+
+@njit(cache=True)
+def cell_diagnostics(U, lam, ok, bounds, n_sigma, n_fine):
+    """Tx, tau (3x3 deviatoric stress) and heat flux q for every cell from
+    the maxent sample grids: the same quantities and definitions as the
+    shock driver's per-cell Python diagnostics (Tx from the grid's <vx^2> and
+    the moments' ux; tau, q from shock_helper.cell_stress_heatflux), without
+    materialising the grids. The grid weights are a product of per-axis
+    factors, so every moment is a product of 1-D sums: O(n_fine) per group.
+    U (N, G, 5), lam/ok from fit_cells_analytic."""
+    N, G = U.shape[0], U.shape[1]
+    Tx = np.zeros(N); tau = np.zeros((N, 3, 3)); q = np.zeros((N, 3))
+    gx = np.empty(n_fine); gy = np.empty(n_fine); gz = np.empty(n_fine)
+    ex = np.empty(n_fine); ey = np.empty(n_fine); ez = np.empty(n_fine)
+    X = np.empty(4); Y = np.empty(4); Z = np.empty(4)
+    have = np.zeros(G, np.bool_)
+    for i in range(N):
+        # pass 1: grid mass, mean velocity, <vx^2>
+        W = 0.0; Sx = 0.0; Sy = 0.0; Sz = 0.0; Sxx = 0.0
+        for g in range(G):
+            have[g] = ok[i, g] and _group_grid(U[i, g], bounds[g], lam[i, g], n_sigma,
+                                               n_fine, gx, gy, gz, ex, ey, ez)
+            if not have[g]:
+                continue
+            _axis_sums(gx, ex, 0.0, X); _axis_sums(gy, ey, 0.0, Y); _axis_sums(gz, ez, 0.0, Z)
+            W += X[0] * Y[0] * Z[0]
+            Sx += X[1] * Y[0] * Z[0]; Sy += X[0] * Y[1] * Z[0]; Sz += X[0] * Y[0] * Z[1]
+            Sxx += X[2] * Y[0] * Z[0]
+        rho = 0.0; rhou = 0.0
+        for g in range(G):
+            rho += U[i, g, 0]; rhou += U[i, g, 1]
+        if rho > 0.0:
+            Tx[i] = Sxx / rho - (rhou / rho) ** 2
+        if W <= 0.0:
+            continue
+        ux = Sx / W; uy = Sy / W; uz = Sz / W
+        # pass 2: central moments about the grid mean
+        P = np.zeros((3, 3)); qq = np.zeros(3)
+        for g in range(G):
+            if not have[g]:
+                continue
+            _group_grid(U[i, g], bounds[g], lam[i, g], n_sigma, n_fine, gx, gy, gz, ex, ey, ez)
+            _axis_sums(gx, ex, ux, X); _axis_sums(gy, ey, uy, Y); _axis_sums(gz, ez, uz, Z)
+            P[0, 0] += X[2] * Y[0] * Z[0]; P[1, 1] += X[0] * Y[2] * Z[0]; P[2, 2] += X[0] * Y[0] * Z[2]
+            P[0, 1] += X[1] * Y[1] * Z[0]; P[0, 2] += X[1] * Y[0] * Z[1]; P[1, 2] += X[0] * Y[1] * Z[1]
+            qq[0] += 0.5 * (X[3] * Y[0] * Z[0] + X[1] * Y[2] * Z[0] + X[1] * Y[0] * Z[2])
+            qq[1] += 0.5 * (X[2] * Y[1] * Z[0] + X[0] * Y[3] * Z[0] + X[0] * Y[1] * Z[2])
+            qq[2] += 0.5 * (X[2] * Y[0] * Z[1] + X[0] * Y[2] * Z[1] + X[0] * Y[0] * Z[3])
+        P[1, 0] = P[0, 1]; P[2, 0] = P[0, 2]; P[2, 1] = P[1, 2]
+        p = (P[0, 0] + P[1, 1] + P[2, 2]) / 3.0
+        for r in range(3):
+            for s in range(3):
+                tau[i, r, s] = P[r, s] - (p if r == s else 0.0)
+            q[i, r] = qq[r]
+    return Tx, tau, q

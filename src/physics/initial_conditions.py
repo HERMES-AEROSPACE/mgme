@@ -294,6 +294,18 @@ def bimodal(cx, cy, cz, u=1.0, beta=3.0):
         * np.exp(-beta * (cy**2 + cz**2))
 
 
+def bimodal_marginal_x(vx, u=1.0, beta=3.0):
+    """Exact marginal f(vx) = int f dvy dvz for ``bimodal``.
+
+    The IC is separable, so integrating out vy,vz only strips the (beta/pi)
+    factors off the transverse Gaussian: the SHAPE along vx is the same one
+    the slice f(vx,0,0) shows, rescaled. That is not true of ``heat_flux``,
+    whose two beams carry different betas -- see heat_flux_marginal_x.
+    """
+    return 0.5 * np.sqrt(beta/np.pi) \
+        * (np.exp(-beta*(vx - u)**2) + np.exp(-beta*(vx + u)**2))
+
+
 # ----------------------------------------------------------- heat flux
 
 def heat_flux(cx, cy, cz, u=1.0/np.sqrt(2.0), beta_hot=1.0, beta_cold=3.0):
@@ -328,6 +340,79 @@ def heat_flux(cx, cy, cz, u=1.0/np.sqrt(2.0), beta_hot=1.0, beta_cold=3.0):
                   + (beta_cold/np.pi)**1.5 * np.exp(-beta_cold * r2_c))
 
 
+def heat_flux_marginal_x(vx, u=1.0/np.sqrt(2.0), beta_hot=1.0, beta_cold=3.0):
+    """Exact marginal f(vx) = int f dvy dvz for ``heat_flux``.
+
+    Each beam contributes sqrt(beta/pi) rather than the slice's (beta/pi)^1.5,
+    so the cold beam -- the taller and narrower of the two -- loses a factor
+    beta_cold/beta_hot = 3 of its prominence relative to the hot one on the way
+    from the slice to the marginal. The two views are therefore genuinely
+    different statements about this IC, unlike for the separable ``bimodal``.
+    """
+    return 0.5 * (np.sqrt(beta_hot/np.pi) * np.exp(-beta_hot*(vx - u)**2)
+                  + np.sqrt(beta_cold/np.pi) * np.exp(-beta_cold*(vx + u)**2))
+
+
+# ----------------------------------------------------- two-temperature beams
+
+def two_temp_beams(cx, cy, cz, u_cold=-0.6, beta_cold=4.0, u_hot=0.9,
+                   beta_hot=1.2, frac_cold=0.5, beta_perp=3.0):
+    """A cold and a hot beam in vx, off-centre; one Maxwellian in vy, vz.
+
+        f = [ frac_cold * G(vx; u_cold, beta_cold)
+              + (1 - frac_cold) * G(vx; u_hot, beta_hot) ]
+            * (beta_perp/pi) exp(-beta_perp (vy^2 + vz^2)),
+        G(v; u, beta) = sqrt(beta/pi) exp(-beta (v - u)^2).
+
+    Non-equilibrium in x only (like ``bimodal``), but with nothing that a
+    single split at vx = 0 can exploit: the beams have different temperatures
+    (T = 1/beta in this module's exp(-v^2/T) convention: 0.25 and 0.83 at the defaults) and the mixture drifts, so it carries a
+    bulk velocity, a normal-stress anisotropy AND a heat flux at once, and
+    no mirror symmetry ties the groups together. Built as the collision-
+    surrogate test case that should need G >= 3 vx-slabs to represent.
+
+    At the defaults: n = 1, u_x = frac_c u_c + (1-frac_c) u_h = 0.15,
+    <vx^2> = 0.856, <vy^2> = <vz^2> = 1/6. NOT covered by the exact rates
+    above (u != 0), so the reference is an MC trajectory, not an oracle.
+    Separable, so the marginal is just the bracket.
+    """
+    gx = frac_cold * np.sqrt(beta_cold/np.pi) * np.exp(-beta_cold*(cx - u_cold)**2) \
+        + (1.0 - frac_cold) * np.sqrt(beta_hot/np.pi) * np.exp(-beta_hot*(cx - u_hot)**2)
+    return gx * (beta_perp/np.pi) * np.exp(-beta_perp*(cy**2 + cz**2))
+
+
+def mott_smith(cx, cy, cz, mach=5.0, T1=0.1, alpha=0.5, gamma=5.0/3.0):
+    """Mott-Smith shock state: upstream + downstream Maxwellians, isotropic each.
+
+        f = w_up M(u1, T1) + (1 - w_up) M(u2, T2),   M(u, T) = Maxwellian at (u, 0, 0)
+
+    The Rankine-Hugoniot jump from upstream Mach ``mach`` (a = sqrt(gamma T / 2)
+    in this module's T = 1/beta convention) fixes u2 and T2. ``alpha`` is the
+    Mott-Smith mixing fraction in density-weighted form: the PARTICLE weight of
+    the upstream beam is w_up = alpha n1 / (alpha n1 + (1 - alpha) n2), with
+    n2/n1 the density ratio, so alpha = 0.5 is the shock centre. Total n = 1.
+
+    Unlike ``two_temp_beams`` each beam is isotropic at its own temperature
+    (that one shares a single beta_perp), which is what a shock's interior is.
+    The shock frame is used: both beams drift in +x. At the defaults (Mach 5,
+    T1 = 0.1): u1 = 1.44, u2 = 0.40, T2/T1 = 8.7, n2/n1 = 3.57, w_up = 0.22,
+    and the upstream beam is narrow (sigma = sqrt(T1/2) = 0.22).
+    NOT covered by the exact rates (u != 0): the reference is an MC trajectory.
+    """
+    M2 = mach**2
+    ratio = (gamma + 1.0) * M2 / ((gamma - 1.0) * M2 + 2.0)
+    T2 = T1 * (2.0*gamma*M2 - (gamma - 1.0)) * ((gamma - 1.0)*M2 + 2.0) \
+        / ((gamma + 1.0)**2 * M2)
+    u1 = mach * np.sqrt(gamma * T1 / 2.0)
+    u2 = u1 / ratio
+    w_up = alpha / (alpha + (1.0 - alpha) * ratio)
+
+    def mw(u, T):
+        return (1.0/(np.pi*T)**1.5) * np.exp(-((cx - u)**2 + cy**2 + cz**2) / T)
+
+    return w_up * mw(u1, T1) + (1.0 - w_up) * mw(u2, T2)
+
+
 # --------------------------------------------------------- equilibrium
 
 def maxwellian(cx, cy, cz, T=1.0):
@@ -352,6 +437,8 @@ INITIAL_CONDITIONS = {
     'bkw': bkw,
     'bimodal': bimodal,
     'heat_flux': heat_flux,
+    'two_temp_beams': two_temp_beams,
+    'mott_smith': mott_smith,
     'maxwellian': maxwellian,
     'drifting_maxwellian': drifting_maxwellian,
 }
