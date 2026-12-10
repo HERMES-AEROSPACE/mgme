@@ -5,6 +5,7 @@ from ..shock_helper import calc_flux_analytical, calc_flux_int
 from ..shock_helper import cell_stress_heatflux
 from ..physics.grid import calculate_velocity_grid
 from ..physics.collide import collide
+from ..physics.maxent_batch import fit_cells_analytic
 from ..config_1d import (CONSTANTS, FREESTREAM_PARAMS, PHYS_SPACE,
                           VELOCITY_SPACE, SIMULATION_PARAMS, AMR, MASTER_GRID,
                           THRESHOLDS, CONVERGENCE)
@@ -23,7 +24,7 @@ from matplotlib import pyplot as plt
 def _print_timing(tim, n_jobs, numXj, skip=5):
     """Mean per-step wall-time breakdown, skipping the first `skip` (JIT) steps."""
     rows = tim[skip:]
-    m = lambda k: float(np.mean([r[k] for r in rows]))
+    m = lambda k: float(np.mean([r.get(k, 0.0) for r in rows]))
     tot = m('total')
     print(f'\n=== TIMING: {len(rows)} steps (first {skip} skipped), numXj={numXj}, '
           f'n_jobs={n_jobs}, groups {rows[0]["groups"]}->{rows[-1]["groups"]} ===')
@@ -32,6 +33,7 @@ def _print_timing(tim, n_jobs, numXj, skip=5):
         ('bc (boundary conditions)',            'bc'),
         ('AMR: per-leaf refit + KL signals',    'amr_fit'),
         ('AMR: apply splits/coarsens + reshape','amr_split'),
+        ('batched maxent Newton (all cells)',   'fit_batch'),
         ('PARALLEL BLOCK (fit+collide+flux per cell)', 'parallel'),
         ('unpack per-cell results',             'unpack'),
         ('transport (KT_central2_v2) + update', 'transport'),
@@ -333,10 +335,12 @@ def run_simulation():
     k1_c_prev = np.zeros((numXj, num_groups, 5))
     pr = cProfile.Profile()
 
-    def step(i, U_i, bounds_list, num_groups, CX_LB, CX_UB, CY_LB, CY_UB, CZ_LB, CZ_UB, key_type, sigma_coeff_hat, omega, alpha, lam_cache_i, do_diag):
+    def step(i, U_i, bounds_list, num_groups, CX_LB, CX_UB, CY_LB, CY_UB, CZ_LB, CZ_UB, key_type, sigma_coeff_hat, omega, alpha, lam_cache_i, do_diag,
+             lam_fit_i=None, fit_ok_i=None):
         _t0 = time.perf_counter()
         # Calculate weights through optimization.
-        weights, num_valid_samples, lam_out, x_s, y_s, z_s, offsets = generate_regular_samples(i, U_i, num_groups, bounds_list, lam_cache_i, n_sigma=SIMULATION_PARAMS['n_sigma'], n_fine=SIMULATION_PARAMS['n_fine'], analytic_fit=SIMULATION_PARAMS['analytic_fit'])
+        weights, num_valid_samples, lam_out, x_s, y_s, z_s, offsets = generate_regular_samples(i, U_i, num_groups, bounds_list, lam_cache_i, n_sigma=SIMULATION_PARAMS['n_sigma'], n_fine=SIMULATION_PARAMS['n_fine'], analytic_fit=SIMULATION_PARAMS['analytic_fit'],
+                                                                                              lam_fit=lam_fit_i, fit_ok=fit_ok_i)
 
         _t1 = time.perf_counter()
         # Advance the collision and flux forward.
@@ -344,7 +348,12 @@ def run_simulation():
                         n_coll, CX_LB, CX_UB, CY_LB, CY_UB, CZ_LB, CZ_UB, key_type, sigma_coeff_hat, omega, alpha)
         _t2 = time.perf_counter()
         # flux = calc_flux_int(num_groups, weights, offsets, x_s, y_s, z_s)
-        flux = calc_flux_analytical(lam_cache_i, bounds_list, num_groups, U_i)
+        # Flux from THIS step's fit (lam_out), not lam_cache_i (last step's):
+        # only the current lam reproduces U_i's moments, which is what makes
+        # the analytic flux consistent with the transported state. lam[0] is
+        # ignored (A comes from U_i[g,0]); a group whose fit failed this step
+        # has lam_out = 0 and contributes no flux.
+        flux = calc_flux_analytical(lam_out, bounds_list, num_groups, U_i)
         _t3 = time.perf_counter()
 
         # Tx / tau / q are output-only diagnostics (nothing in the step reads
@@ -409,6 +418,11 @@ def run_simulation():
     TIMING = os.environ.get('MGME_TIMING', '0') == '1'
     MAXSTEPS = int(os.environ.get('MGME_MAXSTEPS', '0'))
     N_JOBS = int(os.environ.get('MGME_NJOBS', '32'))
+    # Batched compiled maxent Newton (analytic_fit only). MGME_BATCHED_FIT=0
+    # restores the per-group Python solver for A/B.
+    BATCHED_FIT = (SIMULATION_PARAMS['analytic_fit']
+                   and SIMULATION_PARAMS.get('batched_fit', True)
+                   and os.environ.get('MGME_BATCHED_FIT', '1') != '0')
     tim = []            # one dict per step
 
     for t in range(1, n_iters):
@@ -515,11 +529,20 @@ def run_simulation():
 
         _P3 = time.perf_counter()
         dump = (t % OUTPUT_EVERY == 0)
+        # 3b. Maxent Newton for every (cell, group) in one compiled call; the
+        #     per-cell step then only builds sample grids for collide().
+        if BATCHED_FIT:
+            lam_fit, fit_ok = fit_cells_analytic(
+                U, lam_cache, bounds_list, THRESHOLDS['cell_rho_floor'],
+                SIMULATION_PARAMS['n_sigma'])
+        _P3b = time.perf_counter()
         # 4. Per-cell parallel collide + flux on the new partition.
         with parallel_backend('loky', inner_max_num_threads=1):
             step_dt = Parallel(n_jobs=N_JOBS)(
                 delayed(step)(i, U[i], bounds_list, num_groups, CX_LB, CX_UB, CY_LB, CY_UB, CZ_LB, CZ_UB, \
-                            key_type, sigma_coeff_hat, omega, alpha, lam_cache[i], dump)
+                            key_type, sigma_coeff_hat, omega, alpha, lam_cache[i], dump,
+                            lam_fit[i] if BATCHED_FIT else None,
+                            fit_ok[i] if BATCHED_FIT else None)
                 for i in range(0, numXj)
             )
 
@@ -711,7 +734,7 @@ def run_simulation():
             tim.append(dict(
                 groups=num_groups,
                 bc=_P1 - _P0, amr_fit=_P2 - _P1, amr_split=_P3 - _P2,
-                parallel=_P4 - _P3, unpack=_P5 - _P4 - 0.0,
+                fit_batch=_P3b - _P3, parallel=_P4 - _P3b, unpack=_P5 - _P4 - 0.0,
                 transport=_P6 - _P5, io=_P7 - _P6, total=_P7 - _P0,
                 c_fit=cell_t[0], c_coll=cell_t[1], c_flux=cell_t[2], c_diag=cell_t[3]))
 

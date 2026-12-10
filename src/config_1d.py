@@ -51,6 +51,10 @@ SIMULATION_PARAMS = {
     # choice (uniform vs per-group a_plus) barely mattered, so it was hardcoded
     # to uniform in KT_central2 and the knob removed.
     'analytic_fit': True,
+    # With analytic_fit: solve every cell's maxent Newton in one compiled call
+    # (physics/maxent_batch.fit_cells_analytic, ~100x the per-group Python
+    # solver). Cold starts seed from the Maxwellian instead of CVXPY.
+    'batched_fit': True,
     # KT central-scheme minmod limiter parameter. theta=1 is most
     # dissipative (TVD), theta=2 is least dissipative (still TVD for the
     # generalized minmod). Lower theta -> smoother, higher -> sharper.
