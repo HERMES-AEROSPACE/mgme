@@ -20,7 +20,7 @@ from numba import njit
 
 
 def save_model(path, model, meta):
-    """model: shock_pair.fit_pairs_v2 output. Packs every pair into fixed-size
+    """model: shock_pair.fit_pairs_v2 / fit_pairs_v3 output. Packs every pair into fixed-size
     arrays (self pairs: exponents of the 2 absent variables are 0)."""
     from ..collision_table.shock_pair import exponents
     bounds, deg, lo, hi = model['bounds'], model['deg'], model['lo'], model['hi']
@@ -41,7 +41,7 @@ def save_model(path, model, meta):
         kind[p] = m['kind']; logmax[p] = m['logmax']; mrange[p] = m['mrange']
     np.savez(path, pairs=np.array(pairs, np.int64), lin=lin, gain=gain, kind=kind,
              logmax=logmax, mrange=mrange, expo=expo, nfeat=nfeat,
-             lo=lo, hi=hi, bounds=bounds, deg=deg, **meta)
+             lo=lo, hi=hi, bounds=bounds, deg=deg, version=model.get('version', 2), **meta)
 
 
 def load_model(path):
@@ -50,21 +50,27 @@ def load_model(path):
 
 
 def model_args(M):
-    """Positional arguments of surrogate_rates after (U, ok)."""
+    """Positional arguments of surrogate_rates after (U, ok). Models saved
+    before v3 carry no 'version' and are v2."""
     return (M['pairs'], M['lin'], M['gain'], M['kind'], M['logmax'], M['mrange'],
-            M['expo'], M['nfeat'], M['lo'], M['hi'], int(M['deg']))
+            M['expo'], M['nfeat'], M['lo'], M['hi'], int(M['deg']),
+            int(M['version']) if 'version' in M else 2)
 
 
 @njit(cache=True)
-def surrogate_rates(U, ok, pairs, lin, gain, kind, logmax, mrange, expo, nfeat, lo, hi, deg):
+def surrogate_rates(U, ok, pairs, lin, gain, kind, logmax, mrange, expo, nfeat, lo, hi, deg,
+                    version):
     """U (N, G, 5), ok (N, G) -> rates (N, G, 5) [py, pz rows 0] and the
     number of clamped group-variable evaluations.
 
     Per pair and receiving group a: kind 0 = linear in the Legendre features
-    (always for the parents b, c); kind 1 = gain-only, n = exp(poly) capped
-    at the training max, px = n * poly, e = n * poly with the per-particle
-    means clamped to their training range; kind 2 = structural zero. The
-    pair's conservation defect is then taken off its parents."""
+    (always for the parents b, c); kind 2 = structural zero; kind 1 = gain
+    into a bystander, n = exp(poly) capped at the training max, and
+      version 2: px = n * poly, e = n * poly, the two per-particle means
+                 clamped to their training ranges independently;
+      version 3: u = poly clamped, k = exp(poly clamped), px = n u,
+                 e = n (u^2 + k), so every deposit is a realizable state.
+    The pair's conservation defect is then taken off its parents."""
     N, G = U.shape[0], U.shape[1]
     out = np.zeros((N, G, 5))
     L = np.empty((G, 2, deg + 1))
@@ -114,6 +120,13 @@ def surrogate_rates(U, ok, pairs, lin, gain, kind, logmax, mrange, expo, nfeat, 
                     tg[k] = s
                 if ka == 0:
                     y[a, 0] = tg[0]; y[a, 1] = tg[1]; y[a, 2] = tg[2]
+                elif version == 3:
+                    nn = math.exp(min(tg[0], logmax[p, a]))
+                    uu = min(max(tg[1], mrange[p, a, 0, 0]), mrange[p, a, 0, 1])
+                    kk = math.exp(min(max(tg[2], mrange[p, a, 1, 0]), mrange[p, a, 1, 1]))
+                    y[a, 0] = nn
+                    y[a, 1] = nn * uu
+                    y[a, 2] = nn * (uu * uu + kk)
                 else:
                     nn = math.exp(min(tg[0], logmax[p, a]))
                     y[a, 0] = nn

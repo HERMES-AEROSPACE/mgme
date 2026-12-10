@@ -17,7 +17,7 @@ from src.physics.collide import seed_collide
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SURROGATE = os.path.join(ROOT, 'src', 'collision_table', 'results',
-                         'shock_Ma3_7g_pair_v2.npz')
+                         'shock_Ma3_7g_pair_v3.npz')
 MA3_CUTS = '-2.375,0,0.75,2.3125,3.875,5.4375'   # partition the model was trained on
 
 
