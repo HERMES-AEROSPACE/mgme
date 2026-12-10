@@ -1,15 +1,17 @@
 """Batched compiled maxent fit (physics/maxent_batch) vs the per-group Python
-solver it replaces in the shock step.
+solver it is a compiled copy of (maxent.solve_group_newton_analytic), plus the
+sample grids and diagnostics the shock step builds from it.
 
 Synthetic states only: each group holds the exact continuous moments of a
 truncated Maxwellian in a vx slab (the shock's split_axes=[0] layout), plus
-cells that trip each of generate_regular_samples' pre-fit gates.
+cells that trip each of the pre-fit gates.
 """
 import numpy as np
 import pytest
 
 from src.physics.maxent import analytic_moments_hessian, solve_group_newton_analytic
 from src.physics.maxent_batch import fit_cells_analytic, _solve5
+from src.physics.grid import clipped_sample_window, sample_nodes
 from src.shock_helper import generate_regular_samples
 
 RHO_FLOOR = 1e-5
@@ -80,29 +82,31 @@ def test_matches_python_solver_from_warm_start():
         assert abs(lam_new[i, g, 0] - lam_py[0]) < 1e-9
 
 
-def test_sample_grid_matches_generate_regular_samples():
-    """Precomputed-fit path == the old per-group analytic path, given the
-    converged lam as warm start (so the old path skips CVXPY)."""
+def test_sample_grids_from_fit():
+    """generate_regular_samples builds each fitted group's grid from the
+    shared window/node helpers, keeps lam's shape, and recalibrates lam[0] so
+    the grid weights sum to the group's mass; unfitted groups get nothing."""
     U = _states(seed=3, n_cells=8)
     G = len(BOUNDS)
     lam, ok = fit_cells_analytic(U, np.zeros_like(U), BOUNDS, RHO_FLOOR, N_SIGMA)
     for i in range(U.shape[0]):
-        new = generate_regular_samples(i, U[i], G, BOUNDS, lam[i], n_sigma=N_SIGMA,
-                                       n_fine=N_FINE, analytic_fit=True,
-                                       lam_fit=lam[i], fit_ok=ok[i])
-        old = generate_regular_samples(i, U[i], G, BOUNDS, lam[i], n_sigma=N_SIGMA,
-                                       n_fine=N_FINE, analytic_fit=True)
-        w_new, nv_new, lam_out_new, x_new = new[0], new[1], new[2], new[3]
-        w_old, nv_old, lam_out_old, x_old = old[0], old[1], old[2], old[3]
-        assert np.array_equal(nv_new > 0, nv_old > 0)
-        np.testing.assert_array_equal(x_new, x_old)
-        np.testing.assert_allclose(w_new, w_old, rtol=1e-8, atol=1e-300)
-        np.testing.assert_allclose(lam_out_new, lam_out_old, rtol=1e-8, atol=1e-10)
-        # lam_out carries the GRID lam[0] calibration: weights sum to the mass
+        w, nv, lam_out, xs, ys, zs, off = generate_regular_samples(
+            U[i], G, BOUNDS, lam[i], ok[i], N_SIGMA, N_FINE)
         for g in range(G):
-            if ok[i, g]:
-                s = slice(g * N_FINE**3, (g + 1) * N_FINE**3)
-                assert np.isclose(w_new[s].sum(), U[i, g, 0], rtol=1e-12)
+            s = slice(off[g], off[g + 1])
+            if not ok[i, g]:
+                assert nv[g] == 0 and not np.any(w[s]) and not np.any(lam_out[g])
+                continue
+            x, y, z = sample_nodes(clipped_sample_window(U[i, g], BOUNDS[g], N_SIGMA), N_FINE)
+            np.testing.assert_array_equal(xs[s], x)
+            np.testing.assert_array_equal(ys[s], y)
+            np.testing.assert_array_equal(zs[s], z)
+            np.testing.assert_array_equal(lam_out[g, 1:], lam[i, g, 1:])
+            l = lam_out[g]
+            w_ref = np.exp(l[0] + l[1]*x + l[2]*y + l[3]*z + l[4]*(x*x + y*y + z*z))
+            np.testing.assert_allclose(w[s], w_ref, rtol=1e-12, atol=0.0)
+            assert np.isclose(w[s].sum(), U[i, g, 0], rtol=1e-12)
+            assert nv[g] > 0
 
 
 def test_solve5_matches_numpy():
@@ -128,8 +132,7 @@ def test_cell_diagnostics_match_sample_grid():
     Tx, tau, q = cell_diagnostics(U, lam, ok, BOUNDS, N_SIGMA, N_FINE)
     for i in range(U.shape[0]):
         w, _, _, xs, ys, zs, off = generate_regular_samples(
-            i, U[i], G, BOUNDS, lam[i], n_sigma=N_SIGMA, n_fine=N_FINE,
-            analytic_fit=True, lam_fit=lam[i], fit_ok=ok[i])
+            U[i], G, BOUNDS, lam[i], ok[i], N_SIGMA, N_FINE)
         rho = U[i, :, 0].sum()
         ux = U[i, :, 1].sum() / rho
         tau0, q0, _ = cell_stress_heatflux(G, w, off, xs, ys, zs)

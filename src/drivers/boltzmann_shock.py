@@ -1,9 +1,7 @@
 import numpy as np
 from ..banner import print_banner
-from ..shock_helper import ic, ic_analytic, KT_central2, KT_central2_v2, generate_regular_samples
-from ..shock_helper import calc_flux_analytical, calc_flux_int
-from ..shock_helper import cell_stress_heatflux
-from ..physics.grid import calculate_velocity_grid
+from ..shock_helper import (ic_analytic, KT_central2, generate_regular_samples,
+                            calc_flux_analytical)
 from ..physics.collide import collide
 from ..physics.maxent_batch import fit_cells_analytic, cell_diagnostics
 from ..physics.collide_surrogate import load_model, model_args, surrogate_rates
@@ -13,13 +11,10 @@ from ..config_1d import (CONSTANTS, FREESTREAM_PARAMS, PHYS_SPACE,
 from ..amr import VelocityGroup, fit_maxent_weights
 from ..amr.shock_amr import (bounds_list_from_leaves, apply_splits,
                               apply_coarsens)
-import itertools
 from scipy import special
 from joblib import Parallel, delayed, parallel_backend
-import time, sys, cProfile, io, pstats, csv, os
+import time, os
 from numba import types
-from scipy.stats import qmc
-from matplotlib import pyplot as plt
 
 
 def _print_timing(tim, n_jobs, numXj, skip=5):
@@ -35,19 +30,20 @@ def _print_timing(tim, n_jobs, numXj, skip=5):
         ('AMR: per-leaf refit + KL signals',    'amr_fit'),
         ('AMR: apply splits/coarsens + reshape','amr_split'),
         ('batched maxent Newton (all cells)',   'fit_batch'),
-        ('PARALLEL BLOCK (fit+collide+flux per cell)', 'parallel'),
-        ('unpack per-cell results',             'unpack'),
-        ('transport (KT_central2_v2) + update', 'transport'),
+        ('PARALLEL BLOCK (grids+collide+flux per cell)', 'parallel'),
+        ('unpack per-cell results + diagnostics', 'unpack'),
+        ('transport (KT_central2) + update',    'transport'),
         ('I/O + convergence check',             'io'),
     ]
     for lab, k in named:
         print(f'{lab:42s}{1e3*m(k):10.1f}{100*m(k)/tot:8.1f}%')
     print(f'{"TOTAL":42s}{1e3*tot:10.1f}{100.0:8.1f}%')
-    print('  inside the parallel block, summed over cells (CPU-time, not wall):')
+    print('  per-cell work, summed over cells (CPU-time, not wall):')
     cs = {k: m(k) for k in ('c_fit', 'c_coll', 'c_flux', 'c_diag')}
     csum = sum(cs.values())
-    ideal = csum / max(1, min(n_jobs, numXj))
-    for lab, k in [('maxent fit + sample grid', 'c_fit'), ('collide()', 'c_coll'),
+    # Diagnostics run after the block (one compiled call over all cells).
+    ideal = (csum - cs['c_diag']) / max(1, min(n_jobs, numXj))
+    for lab, k in [('sample grids', 'c_fit'), ('collide() / surrogate', 'c_coll'),
                    ('calc_flux_analytical', 'c_flux'), ('Tx/stress/heat-flux diagnostics', 'c_diag')]:
         print(f'    {lab:38s}{1e3*cs[k]:10.1f}{100*cs[k]/csum:8.1f}% of cell time')
     print(f'    cell-time sum {1e3*csum:.1f} ms; ideal wall at {min(n_jobs, numXj)} workers '
@@ -87,7 +83,6 @@ def run_simulation():
     T2 = T1 * (((gamma - 1) * Ma1**2 + 2) * (2 * gamma * Ma1**2 - (gamma - 1)))/((gamma + 1)**2 * Ma1**2)
     P2 = P1 * ((2 * gamma * Ma1**2) - (gamma - 1))/(gamma + 1)
     rho2 = P2/(R * T2)
-    a2 = np.sqrt(gamma * R * T2)
     u2 = u1 * rho1/rho2
     Ma2 = Ma1 * u2/u1 * (T1/T2)**0.5
     n2 = P2/(R * T2) * 1/m
@@ -113,27 +108,16 @@ def run_simulation():
     print('Collision cross section omega:', omega)
 
     print("---------------------------SETTING UP INITIAL CONDITION---------------------------")
-    # Set up velocity and physical space grid.
-    cx_vec, cy_vec, cz_vec, cx, cy, cz = calculate_velocity_grid(VELOCITY_SPACE)
+    # Physical-space grid. (The velocity domain is just the box in
+    # VELOCITY_SPACE; nothing is stored on a velocity grid.)
     xj_vec = np.linspace(PHYS_SPACE['xj_range'][0], PHYS_SPACE['xj_range'][1], PHYS_SPACE['num_xj'])
     dx = np.abs(xj_vec[1] - xj_vec[0])
-    dcx = np.abs(cx_vec[1] - cx_vec[0])
-    dcy = np.abs(cy_vec[1] - cy_vec[0])
-    dcz = np.abs(cz_vec[1] - cz_vec[0])
-    Xj_l = PHYS_SPACE['xj_range'][0]
-    Xj_u = PHYS_SPACE['xj_range'][1]
     numXj = PHYS_SPACE['num_xj']
 
     # Set up time step and simulation parameters.
     cfl = SIMULATION_PARAMS['cfl']
     t_end = float(os.environ.get('MGME_TEND', SIMULATION_PARAMS['t_end']))
     theta = SIMULATION_PARAMS['theta']
-    # KT dissipation-speed A/B knobs (env-overridable, no committed-config change):
-    #   MGME_APLUS_MODE = 'uniform' (default) | 'pergroup'
-    #   MGME_APLUS_SCALE = float multiplier on a_plus (default 1.0)
-    aplus_uniform = os.environ.get('MGME_APLUS_MODE', 'uniform') != 'pergroup'
-    aplus_scale = float(os.environ.get('MGME_APLUS_SCALE', '1.0'))
-    print(f'KT a_plus: {"uniform" if aplus_uniform else "PER-GROUP"} scale={aplus_scale}')
     T_local = T2 / T_ref   # downstream temperature, nondimensional
     T_d = 273 / T_ref           # reference temperature used to calculate species diameter
     v_max = np.max([np.abs(CX_UB), np.abs(CX_LB)])
@@ -184,21 +168,8 @@ def run_simulation():
     # Maxwellian moments via erf-based integrals, exact for the Maxwellian
     # IC and conservative across arbitrary leaf partitions.
     root_leaf_bounds = np.array([[CX_LB, CX_UB, CY_LB, CY_UB, CZ_LB, CZ_UB]])
-    restart = 0
     U0 = ic_analytic(n_val, u_val, T_val, numXj, root_leaf_bounds)
-    f = None  # legacy return — not used downstream (kept None for clarity)
-    if restart:
-        data = np.load('simulation_data/U2000.npy')
-        print('Restarting from...')
-        U = data
-    else:
-        U = U0.copy()
-    # IC distribution plot — skipped under analytic IC (f is None) since
-    # we no longer materialize the discrete distribution.
-    if f is not None:
-        plt.plot(cy_vec, np.trapezoid(np.trapezoid(f[0], cz_vec, axis=2), cx_vec, axis=0))
-        plt.plot(cy_vec, np.trapezoid(np.trapezoid(n_val[-1] * f[-1], cz_vec, axis=2), cx_vec, axis=0))
-        plt.savefig('plots/icdist.pdf')
+    U = U0.copy()
 
     # Output dir: overridable via MGME_OUTDIR so an A/B run writes to a
     # separate directory instead of clobbering the default simulation_data/.
@@ -264,16 +235,15 @@ def run_simulation():
             if leaf.can_split(leaf.split_dim):
                 leaf.split(0)
 
-    # Force a permanent group boundary at vx=0 so NO group straddles zero. This
-    # lets outflow_mode='kinetic' classify every group as purely incoming
-    # (vx>0) or outgoing (vx<0) at each boundary. Runtime AMR only bisects
-    # (which preserves an existing boundary) and coarsening is disabled, so this
-    # one-time split persists for the whole run. At most one leaf straddles 0.
-    if AMR.get('force_zero_split', False):
-        for leaf in root.get_leaves():
-            if leaf.xbounds[0] < 0.0 < leaf.xbounds[1]:
-                leaf.split_at(0.0, dim=0)
-                break
+    # Force a permanent group boundary at vx=0 so NO group straddles zero. The
+    # kinetic BC needs it: it classifies every group as purely incoming or
+    # outgoing at each boundary. Runtime AMR only bisects (which preserves an
+    # existing boundary) and coarsening is disabled, so this one-time split
+    # persists for the whole run. At most one leaf straddles 0.
+    for leaf in root.get_leaves():
+        if leaf.xbounds[0] < 0.0 < leaf.xbounds[1]:
+            leaf.split_at(0.0, dim=0)
+            break
 
     # Fixed partition: cut the tree at every listed vx and switch runtime AMR
     # off, so the groups never change (what a surrogate trained on one
@@ -294,37 +264,14 @@ def run_simulation():
             raise ValueError(f'fixed_partition_cuts {sorted(FIXED_CUTS)} do not '
                              f'cover the initial splits: leaf edges are {edges}')
 
-    # Build leaf-bounds → grid-index slices for ic(), which expects integer
-    # index ranges. Boundary leaves whose upper bound matches the grid wall
-    # need to be promoted to the full count (searchsorted returns the
-    # interior index otherwise).
-    def _leaf_index_bounds(leaves):
-        out = []
-        for leaf in leaves:
-            xlo_i = int(np.searchsorted(cx_vec, leaf.xbounds[0]))
-            xhi_i = int(np.searchsorted(cx_vec, leaf.xbounds[1]))
-            ylo_i = int(np.searchsorted(cy_vec, leaf.ybounds[0]))
-            yhi_i = int(np.searchsorted(cy_vec, leaf.ybounds[1]))
-            zlo_i = int(np.searchsorted(cz_vec, leaf.zbounds[0]))
-            zhi_i = int(np.searchsorted(cz_vec, leaf.zbounds[1]))
-            if leaf.xbounds[1] >= cx_vec[-1] - 1e-9:
-                xhi_i = VELOCITY_SPACE['num_cx']
-            if leaf.ybounds[1] >= cy_vec[-1] - 1e-9:
-                yhi_i = VELOCITY_SPACE['num_cy']
-            if leaf.zbounds[1] >= cz_vec[-1] - 1e-9:
-                zhi_i = VELOCITY_SPACE['num_cz']
-            out.append([[xlo_i, xhi_i], [ylo_i, yhi_i], [zlo_i, zhi_i]])
-        return np.array(out)
-
     def _reintegrate_ic(leaves):
         """Re-integrate the (cosine-ramped Maxwellian) IC onto the current
-        partition. Cell 0 of the result is the freestream-Maxwellian
-        inflow used by the per-step BC; the remaining cells aren't read,
-        but the full array keeps shapes aligned with U.
+        partition. Cells 0 and -1 of the result are the freestream and RH
+        reservoirs the kinetic BC reads; the other cells aren't read, but the
+        full array keeps shapes aligned with U.
 
-        Uses ic_analytic so the result is mass-conservative under arbitrary
-        AMR partitions — the prior np.trapezoid path lost ~1 grid-cell of
-        mass per partition boundary."""
+        Uses ic_analytic (erf moments over each box), which is exactly
+        conservative under arbitrary AMR partitions."""
         lb = bounds_list_from_leaves(leaves)  # (n_groups, 6) continuous bounds
         return ic_analytic(n_val, u_val, T_val, numXj, lb)
 
@@ -347,59 +294,36 @@ def run_simulation():
               f'cell-summed rho={leaf.mu[0]:.3f}{empty}')
 
     print("--------------------------------BEGIN SIMULATION----------------------------------")
-    # Cache distribution parameters for Newton solver.
+    # Last step's maxent multipliers: the Newton warm start, and what
+    # apply_splits partitions a splitting group's moments with.
     lam_cache = np.zeros((numXj, num_groups, 5))
     # k1_c from the previous step — feeds the next step's AMR signal pass.
     # Initialized to zeros so step 1's update_rate sees no drive (rate_ema
     # gets seeded on step 2).
     k1_c_prev = np.zeros((numXj, num_groups, 5))
-    pr = cProfile.Profile()
 
-    def step(i, U_i, bounds_list, num_groups, CX_LB, CX_UB, CY_LB, CY_UB, CZ_LB, CZ_UB, key_type, sigma_coeff_hat, omega, alpha, lam_cache_i, do_diag,
-             lam_fit_i=None, fit_ok_i=None):
+    def step(i, U_i, bounds_list, num_groups, CX_LB, CX_UB, CY_LB, CY_UB, CZ_LB, CZ_UB, key_type, sigma_coeff_hat, omega, alpha,
+             lam_fit_i, fit_ok_i):
         _t0 = time.perf_counter()
-        # Calculate weights through optimization.
-        weights, num_valid_samples, lam_out, x_s, y_s, z_s, offsets = generate_regular_samples(i, U_i, num_groups, bounds_list, lam_cache_i, n_sigma=SIMULATION_PARAMS['n_sigma'], n_fine=SIMULATION_PARAMS['n_fine'], analytic_fit=SIMULATION_PARAMS['analytic_fit'],
-                                                                                              lam_fit=lam_fit_i, fit_ok=fit_ok_i)
+        # Sample grids for collide() from this cell's maxent fit.
+        weights, num_valid_samples, lam_out, x_s, y_s, z_s, offsets = generate_regular_samples(
+            U_i, num_groups, bounds_list, lam_fit_i, fit_ok_i,
+            SIMULATION_PARAMS['n_sigma'], SIMULATION_PARAMS['n_fine'])
 
         _t1 = time.perf_counter()
         # Advance the collision and flux forward.
         coll = collide(x_s, y_s, z_s, weights, num_valid_samples, bounds_list, num_groups, \
                         n_coll, CX_LB, CX_UB, CY_LB, CY_UB, CZ_LB, CZ_UB, key_type, sigma_coeff_hat, omega, alpha)
         _t2 = time.perf_counter()
-        # flux = calc_flux_int(num_groups, weights, offsets, x_s, y_s, z_s)
-        # Flux from THIS step's fit (lam_out), not lam_cache_i (last step's):
-        # only the current lam reproduces U_i's moments, which is what makes
-        # the analytic flux consistent with the transported state. lam[0] is
-        # ignored (A comes from U_i[g,0]); a group whose fit failed this step
-        # has lam_out = 0 and contributes no flux.
+        # Flux from THIS step's fit: only the current lam reproduces U_i's
+        # moments, which is what makes the analytic flux consistent with the
+        # transported state. lam[0] is ignored (A comes from U_i[g,0]); a
+        # group whose fit failed this step has lam_out = 0 and contributes no
+        # flux.
         flux = calc_flux_analytical(lam_out, bounds_list, num_groups, U_i)
         _t3 = time.perf_counter()
-
-        # Tx / tau / q are output-only diagnostics (nothing in the step reads
-        # them) and were ~21% of cell time, so compute them only on dump steps.
-        if not do_diag:
-            _t4 = time.perf_counter()
-            return i, coll, flux, lam_out, 0.0, np.zeros((3, 3)), np.zeros(3), \
-                (_t1 - _t0, _t2 - _t1, _t3 - _t2, _t4 - _t3)
-
-        second_moment_x = 0.0
-        rho  = np.sum(U_i[:, 0])          # cell total density
-        rhou = np.sum(U_i[:, 1])          # cell total x-momentum
-        ux   = rhou / rho if rho > 0 else 0.0
-        for j in range(num_groups):
-            start = int(offsets[j])
-            end   = int(offsets[j+1])
-            w_i   = weights[start:end]     # f * dv for this group
-            vx_i  = x_s[start:end]
-            second_moment_x += np.sum(vx_i**2 * w_i)
-        Tx = second_moment_x / rho - ux**2 if rho > 0 else 0.0
-
-        tau, q, _ = cell_stress_heatflux(num_groups, weights, offsets, x_s, y_s, z_s)
-
-        _t4 = time.perf_counter()
-        # Per-cell wall times (s): maxent fit+sampling, collide, flux, diagnostics.
-        return i, coll, flux, lam_out, Tx, tau, q, (_t1 - _t0, _t2 - _t1, _t3 - _t2, _t4 - _t3)
+        # Per-cell wall times (s): sample grids, collide, flux.
+        return i, coll, flux, lam_out, (_t1 - _t0, _t2 - _t1, _t3 - _t2, 0.0)
 
     n_iters = int(np.ceil(int(t_end / dt) / 100) * 100) + 1
     # Steps between dumps of U/Tx/tau/q/bounds; also the convergence-check
@@ -418,11 +342,6 @@ def run_simulation():
     TIMING = os.environ.get('MGME_TIMING', '0') == '1'
     MAXSTEPS = int(os.environ.get('MGME_MAXSTEPS', '0'))
     N_JOBS = int(os.environ.get('MGME_NJOBS', '32'))
-    # Batched compiled maxent Newton (analytic_fit only). MGME_BATCHED_FIT=0
-    # restores the per-group Python solver for A/B.
-    BATCHED_FIT = (SIMULATION_PARAMS['analytic_fit']
-                   and SIMULATION_PARAMS.get('batched_fit', True)
-                   and os.environ.get('MGME_BATCHED_FIT', '1') != '0')
     tim = []            # one dict per step
 
     # Collision model: 'mc' (sample grids + collide()) or 'surrogate' (the
@@ -434,9 +353,9 @@ def run_simulation():
     if SURROGATE:
         sur_path = os.environ.get('MGME_SURROGATE', SIMULATION_PARAMS.get('surrogate_model'))
         SM = load_model(sur_path)
-        if FIXED_CUTS is None or not BATCHED_FIT:
+        if FIXED_CUTS is None:
             raise ValueError('collision_model=surrogate needs a fixed partition '
-                             '(fixed_partition_cuts) and batched_fit')
+                             '(fixed_partition_cuts)')
         if SM['bounds'].shape != bounds_list.shape or not np.allclose(SM['bounds'], bounds_list):
             raise ValueError(f'surrogate {sur_path} was trained on another partition')
         for key, val in [('omega', omega), ('alpha', alpha), ('sigma_hat', sigma_coeff_hat),
@@ -451,44 +370,23 @@ def run_simulation():
         if MAXSTEPS and t > MAXSTEPS:
             break
         _P0 = time.perf_counter()
-        # 1. Boundary conditions (use current U shape).
-        # outflow_mode overridable at runtime via env MGME_OUTFLOW (A/B without
-        # editing the committed config).
-        outflow = os.environ.get('MGME_OUTFLOW', SIMULATION_PARAMS.get('outflow_mode', 'zerograd'))
-        if outflow == 'kinetic':
-            # Kinetic (group) upwinding BC. A group is INCOMING at a boundary if
-            # its velocity slab points into the domain; with the forced vx=0
-            # boundary (AMR['force_zero_split']) every group is purely vx>=0 or
-            # vx<=0, so the classification is exact. INLET (left, into-domain =
-            # vx>0): incoming = rightward groups (xlo>=0) -> set to freestream
-            # reservoir U0[0]; outgoing -> zero-gradient. OUTLET is handled in
-            # the chain below using outlet_incoming. This is the kinetic-correct
-            # BC: it pins only the incoming half (a restoring force) without the
-            # full-moment over-specification that gives 'dirichlet' its outlet
-            # boundary layer. Reduces to the legacy fixed inlet when the inflow
-            # is fully supersonic (all groups rightward -> inlet_incoming all True).
-            xlo = bounds_list[:, 0]
-            xhi = bounds_list[:, 1]
-            inlet_incoming  = xlo >= 0.0
-            outlet_incoming = xhi <= 0.0
-            U[0,  inlet_incoming] = U0[0,  inlet_incoming]
-            U[0, ~inlet_incoming] = U[1,  ~inlet_incoming]
-        else:
-            U[0, :] = U0[0, :]
-        if outflow == 'dirichlet':
-            # Pin all 5 moments to the RH downstream Maxwellian. Anchors the
-            # drift but OVER-specifies a subsonic outflow (forces the two
-            # outgoing characteristics) -> density boundary layer at the outlet.
-            U[-1, :] = U0[-1, :]
-        elif outflow == 'kinetic':
-            # OUTLET (right, into-domain = vx<0): incoming = leftward groups
-            # (xhi<=0) -> set to the RH downstream reservoir U0[-1]; outgoing
-            # (rightward) -> zero-gradient free outflow. Masks computed in the
-            # inlet block above from the same bounds_list.
-            U[-1,  outlet_incoming] = U0[-1,  outlet_incoming]
-            U[-1, ~outlet_incoming] = U[-2,  ~outlet_incoming]
-        else:  # 'zerograd'
-            U[-1, :] = U[-2, :]
+        # 1. Kinetic (group-upwinding) boundary conditions. A group is
+        # INCOMING at a boundary if its velocity slab points into the domain;
+        # the forced vx=0 boundary makes every group purely vx>=0 or vx<=0, so
+        # the classification is exact. Incoming groups are set to the
+        # equilibrium reservoir (freestream U0[0] at the inlet, RH downstream
+        # U0[-1] at the outlet); outgoing groups are zero-gradient. Pinning
+        # only the incoming half anchors the shock without over-specifying the
+        # subsonic outlet (pinning all 5 moments there leaves an outlet
+        # boundary layer; zero-gradient everywhere lets the shock drift). With
+        # a fully supersonic inflow every inlet group is incoming, i.e. a
+        # fixed inlet.
+        inlet_incoming  = bounds_list[:, 0] >= 0.0
+        outlet_incoming = bounds_list[:, 1] <= 0.0
+        U[0,  inlet_incoming] = U0[0,  inlet_incoming]
+        U[0, ~inlet_incoming] = U[1,  ~inlet_incoming]
+        U[-1,  outlet_incoming] = U0[-1,  outlet_incoming]
+        U[-1, ~outlet_incoming] = U[-2,  ~outlet_incoming]
 
         _P1 = time.perf_counter()
         # 2. AMR signal update + decisions, BEFORE collide. Tree's view
@@ -525,10 +423,6 @@ def run_simulation():
                 leaf.rate_ema = g_ema * leaf.rate_ema + (1.0 - g_ema) * r
 
             leaf.accumulate_kl()
-            # print(f't={t} g={g} rate_ema={leaf.rate_ema:.3e} '
-            #       f'kl_accum={leaf.kl_accum:.3e} '
-            #       f'r_cellmax={r:.3e} '
-            #       f'argmax_cell={int(per_cell_r.argmax()) if per_cell_r.size else -1}')
 
         _P2 = time.perf_counter()
         n_leaves_before = U.shape[1]
@@ -553,17 +447,16 @@ def run_simulation():
 
         _P3 = time.perf_counter()
         dump = (t % OUTPUT_EVERY == 0)
-        # 3b. Maxent Newton for every (cell, group) in one compiled call; the
-        #     per-cell step then only builds sample grids for collide().
-        if BATCHED_FIT:
-            lam_fit, fit_ok = fit_cells_analytic(
-                U, lam_cache, bounds_list, THRESHOLDS['cell_rho_floor'],
-                SIMULATION_PARAMS['n_sigma'])
+        # 3b. Maxent Newton (analytic erf moments) for every (cell, group) in
+        #     one compiled call.
+        lam_fit, fit_ok = fit_cells_analytic(
+            U, lam_cache, bounds_list, THRESHOLDS['cell_rho_floor'],
+            SIMULATION_PARAMS['n_sigma'])
         _P3b = time.perf_counter()
+        cell_t = np.zeros(4)
         if SURROGATE:
             # 4'. Surrogate collision rates for every cell in one call; flux
-            #     from this step's fit. Tx/tau/q on dump steps from the sample
-            #     grids' separable moments (cell_diagnostics), never built.
+            #     from this step's fit. No sample grids are built.
             _c0 = time.perf_counter()
             k1_c, n_clamp = surrogate_rates(U, fit_ok, *SUR_ARGS)
             n_clamp_total += n_clamp
@@ -571,36 +464,19 @@ def run_simulation():
             for i in range(numXj):
                 F1[i] = calc_flux_analytical(lam_fit[i], bounds_list, num_groups, U[i])
             lam_cache = lam_fit
-            _c2 = time.perf_counter()
-            if dump:
-                Tx_hist, tau_hist, q_hist = cell_diagnostics(
-                    U, lam_fit, fit_ok, bounds_list, SIMULATION_PARAMS['n_sigma'],
-                    SIMULATION_PARAMS['n_fine'])
-            else:
-                Tx_hist  = np.zeros(numXj)
-                tau_hist = np.zeros((numXj, 3, 3))
-                q_hist   = np.zeros((numXj, 3))
-            cell_t = np.array([0.0, _c1 - _c0, _c2 - _c1, time.perf_counter() - _c2])
-            _P4 = time.perf_counter()
+            cell_t[1:3] = (_c1 - _c0, time.perf_counter() - _c1)
             step_dt = ()
         else:
-          # 4. Per-cell parallel collide + flux on the new partition.
+          # 4. Per-cell parallel sample grids + collide + flux.
           with parallel_backend('loky', inner_max_num_threads=1):
             step_dt = Parallel(n_jobs=N_JOBS)(
                 delayed(step)(i, U[i], bounds_list, num_groups, CX_LB, CX_UB, CY_LB, CY_UB, CZ_LB, CZ_UB, \
-                            key_type, sigma_coeff_hat, omega, alpha, lam_cache[i], dump,
-                            lam_fit[i] if BATCHED_FIT else None,
-                            fit_ok[i] if BATCHED_FIT else None)
+                            key_type, sigma_coeff_hat, omega, alpha, lam_fit[i], fit_ok[i])
                 for i in range(0, numXj)
             )
+        _P4 = time.perf_counter()
 
-          _P4 = time.perf_counter()
-          Tx_hist  = np.zeros(numXj)
-          tau_hist = np.zeros((numXj, 3, 3))
-          q_hist   = np.zeros((numXj, 3))
-          cell_t   = np.zeros(4)
-
-        for i, coll, flux, lam_out, Tx, tau, q, ct in step_dt:
+        for i, coll, flux, lam_out, ct in step_dt:
             cell_t += ct
             k1_c[i, :, 0] = coll[0]
             k1_c[i, :, 1] = coll[1]
@@ -609,18 +485,20 @@ def run_simulation():
             k1_c[i, :, 4] = coll[4]
             F1[i] = flux
             lam_cache[i] = lam_out
-            Tx_hist[i]  = Tx
-            tau_hist[i] = tau
-            q_hist[i]   = q
 
-        # 5. Transport on the same new partition. KT_central2_v2 is the
-        #    interface-loop form (behavior-identical to KT_central2 to ~1e-13,
-        #    pinned by tests/test_kt_interface_equiv.py); it isolates the single
-        #    interface flux so the spatially-adaptive partition work can splice
-        #    overlay-remapped face states at a mismatched-partition seam.
+        # Output-only Tx / tau / q (nothing in the step reads them), on dump
+        # steps: separable 1-D sums over the same sample grids collide() uses,
+        # without building them.
+        if dump:
+            _d0 = time.perf_counter()
+            Tx_hist, tau_hist, q_hist = cell_diagnostics(
+                U, lam_fit, fit_ok, bounds_list, SIMULATION_PARAMS['n_sigma'],
+                SIMULATION_PARAMS['n_fine'])
+            cell_t[3] = time.perf_counter() - _d0
+
+        # 5. Transport on the same partition.
         _P5 = time.perf_counter()
-        k1_f = KT_central2_v2(U, F1, numXj, num_groups, dt, dx, bounds_list, theta,
-                              aplus_uniform, aplus_scale)
+        k1_f = KT_central2(U, F1, numXj, num_groups, dt, dx, bounds_list, theta)
 
         U += (k1_f + k1_c) * dt
 
@@ -715,7 +593,7 @@ def run_simulation():
             tim.append(dict(
                 groups=num_groups,
                 bc=_P1 - _P0, amr_fit=_P2 - _P1, amr_split=_P3 - _P2,
-                fit_batch=_P3b - _P3, parallel=_P4 - _P3b, unpack=_P5 - _P4 - 0.0,
+                fit_batch=_P3b - _P3, parallel=_P4 - _P3b, unpack=_P5 - _P4,
                 transport=_P6 - _P5, io=_P7 - _P6, total=_P7 - _P0,
                 c_fit=cell_t[0], c_coll=cell_t[1], c_flux=cell_t[2], c_diag=cell_t[3]))
 

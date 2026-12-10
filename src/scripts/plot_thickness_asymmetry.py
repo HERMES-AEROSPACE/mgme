@@ -62,7 +62,7 @@ C_EXP = '#eb6834'                    # orange (experiment, when --exp)
 #
 # The first field is an internal KEY, not the legend text. The directory names
 # ("_7g", "_12g") are nicknames for the REQUESTED resolution and do not match
-# the leaf count actually realized: initial_splits + force_zero_split + initial
+# the leaf count actually realized: initial_splits + the vx=0 split + initial
 # refinement depend on the IC, so the fine sweep runs 13-15 groups (never 12)
 # and the coarse one 7-8. Curves are therefore labelled by REFINEMENT LEVEL,
 # not group count: the level is the AMR knob that was actually held fixed

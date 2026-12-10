@@ -1,29 +1,12 @@
-from numba import jit, types, njit
-from numba.typed import Dict
+"""1-D shock helpers: analytic IC moments, analytic maxent flux, KT
+transport, per-cell sample grids and stress/heat-flux diagnostics."""
+from numba import jit
 import numpy as np
-from scipy import optimize, special, interpolate
-from matplotlib import pyplot as plt
 import math
-import cvxpy as cp
-import sys
-from scipy.special import erf
-from scipy.stats import norm, qmc
-import time
+from scipy import special
 
-from .physics.moments import moments, moment_eq, calc_moment
-from .physics.grid import (calculate_velocity_grid, clipped_sample_window,
-                           sample_nodes)
-from .physics.maxent import solve_group_newton, solve_group_newton_analytic
-from .physics.collide import collide
-from .config_1d import THRESHOLDS
+from .physics.grid import clipped_sample_window, sample_nodes
 
-
-def initialize_maxwellian(m_hat, n_hat, T_hat, v_hat, cx, cy, cz):
-    A = n_hat * (m_hat / (np.pi * T_hat))**1.5
-    beta = m_hat / T_hat
-    dist = A * np.exp(-beta * ((cx - v_hat)**2 + cy**2 + cz**2))
-
-    return dist
 
 def _maxwellian_moments_box(n, u, T, xlo, xhi, ylo, yhi, zlo, zhi):
     """Analytic five-moment integral of a Maxwellian f(v) =
@@ -85,133 +68,6 @@ def ic_analytic(n_val, u_val, T_val, numXj, leaf_bounds):
                 leaf_bounds[g, 4], leaf_bounds[g, 5])
     return U0
 
-
-def ic(cx, cy, cz, cx_vec, cy_vec, cz_vec, n_val, u_val, T_val, numCx, numCy, numCz, numXj, num_groups, group_bounds):
-    f = np.zeros((numXj, numCx, numCy, numCz))
-    U0 = np.zeros((numXj, num_groups, 5))
-
-    for point in range(0, numXj):
-        m_hat = 1.0
-        f[point] = initialize_maxwellian(m_hat, n_val[point], T_val[point], u_val[point], cx, cy, cz)
-
-        for i in range(0, num_groups):
-            lb_cx = group_bounds[i, 0, 0]
-            ub_cx = group_bounds[i, 0, 1]
-            lb_cy = group_bounds[i, 1, 0]
-            ub_cy = group_bounds[i, 1, 1]
-            lb_cz = group_bounds[i, 2, 0]
-            ub_cz = group_bounds[i, 2, 1]
-
-            U0[point, i] = calc_moment(f[point, lb_cx:ub_cx, lb_cy:ub_cy, lb_cz:ub_cz], \
-                cx[lb_cx:ub_cx, lb_cy:ub_cy, lb_cz:ub_cz], cy[lb_cx:ub_cx, lb_cy:ub_cy, lb_cz:ub_cz], cz[lb_cx:ub_cx, lb_cy:ub_cy, lb_cz:ub_cz], \
-                cx_vec[lb_cx:ub_cx], cy_vec[lb_cy:ub_cy], cz_vec[lb_cz:ub_cz])
-
-    return (U0, f)
-
-def calc_integral(bk, wxk, wyk, wzk, bounds_list, numXj, numGroups):
-    I0x, I0y, I0z = np.zeros((numXj, numGroups)), np.zeros((numXj, numGroups)), np.zeros((numXj, numGroups))
-    I1x, I1y, I1z = np.zeros((numXj, numGroups)), np.zeros((numXj, numGroups)), np.zeros((numXj, numGroups))
-    I2x, I2y, I2z = np.zeros((numXj, numGroups)), np.zeros((numXj, numGroups)), np.zeros((numXj, numGroups))
-    I3x, I3y, I3z = np.zeros((numXj, numGroups)), np.zeros((numXj, numGroups)), np.zeros((numXj, numGroups))
-
-    for point in range(0, numXj):
-        for i in range(0, numGroups):
-            if bk[point, i] != 0.0:
-                b = bk[point, i]
-                wx = wxk[point, i]
-                wy = wyk[point, i]
-                wz = wzk[point, i]
-
-                ci_cx = bounds_list[i, 0]
-                cf_cx = bounds_list[i, 1]
-                ci_cy = bounds_list[i, 2]
-                cf_cy = bounds_list[i, 3]
-                ci_cz = bounds_list[i, 4]
-                cf_cz = bounds_list[i, 5]
-
-                I0x[point, i] = np.sqrt(np.pi / (4 * b)) * (special.erf(np.sqrt(b) * (cf_cx - wx)) - special.erf(np.sqrt(b) * (ci_cx - wx)))
-                I0y[point, i] = np.sqrt(np.pi / (4 * b)) * (special.erf(np.sqrt(b) * (cf_cy - wy)) - special.erf(np.sqrt(b) * (ci_cy - wy)))
-                I0z[point, i] = np.sqrt(np.pi / (4 * b)) * (special.erf(np.sqrt(b) * (cf_cz - wz)) - special.erf(np.sqrt(b) * (ci_cz - wz)))
-
-                I1x[point, i] = (np.exp(-b * (ci_cx - wx)**2) - np.exp(-b * (cf_cx - wx)**2)) / (2 * b)
-                I1y[point, i] = (np.exp(-b * (ci_cy - wy)**2) - np.exp(-b * (cf_cy - wy)**2)) / (2 * b)
-                I1z[point, i] = (np.exp(-b * (ci_cz - wz)**2) - np.exp(-b * (cf_cz - wz)**2)) / (2 * b)
-
-                I2x[point, i] = -np.sqrt(np.pi) / (2 * np.sqrt(b)) * \
-                    ((np.exp(-b * (cf_cx - wx)**2) * (cf_cx - wx))/np.sqrt(np.pi * b) - (np.exp(-b * (ci_cx - wx)**2) * (ci_cx - wx))/np.sqrt(np.pi * b)) + \
-                        np.sqrt(np.pi)/(4 * np.sqrt(b**3)) * (special.erf(np.sqrt(b) * (cf_cx - wx)) - special.erf(np.sqrt(b) * (ci_cx - wx)))
-                I2y[point, i] = -np.sqrt(np.pi) / (2 * np.sqrt(b)) * \
-                    ((np.exp(-b * (cf_cy - wy)**2) * (cf_cy - wy))/np.sqrt(np.pi * b) - (np.exp(-b * (ci_cy - wy)**2) * (ci_cy - wy))/np.sqrt(np.pi * b)) + \
-                        np.sqrt(np.pi)/(4 * np.sqrt(b**3)) * (special.erf(np.sqrt(b) * (cf_cy - wy)) - special.erf(np.sqrt(b) * (ci_cy - wy)))
-                I2z[point, i] = -np.sqrt(np.pi) / (2 * np.sqrt(b)) * \
-                    ((np.exp(-b * (cf_cz - wz)**2) * (cf_cz - wz))/np.sqrt(np.pi * b) - (np.exp(-b * (ci_cz - wz)**2) * (ci_cz - wz))/np.sqrt(np.pi * b)) + \
-                        np.sqrt(np.pi)/(4 * np.sqrt(b**3)) * (special.erf(np.sqrt(b) * (cf_cz - wz)) - special.erf(np.sqrt(b) * (ci_cz - wz)))
-
-                I3x[point, i] = 1/b * I1x[point, i] + 1 / (2 * b) * ((ci_cx - wx)**2 * np.exp(-b * (ci_cx - wx)**2) - (cf_cx - wx)**2 * np.exp(-b * (cf_cx - wx)**2))
-                I3y[point, i] = 1/b * I1y[point, i] + 1 / (2 * b) * ((ci_cy - wy)**2 * np.exp(-b * (ci_cy - wy)**2) - (cf_cy - wy)**2 * np.exp(-b * (cf_cy - wy)**2))
-                I3z[point, i] = 1/b * I1z[point, i] + 1 / (2 * b) * ((ci_cz - wz)**2 * np.exp(-b * (ci_cz - wz)**2) - (cf_cz - wz)**2 * np.exp(-b * (cf_cz - wz)**2))
-            else:
-                I0x[point, i] = 0.0
-                I0y[point, i] = 0.0
-                I0z[point, i] = 0.0
-                I1x[point, i] = 0.0
-                I1y[point, i] = 0.0
-                I1z[point, i] = 0.0
-                I2x[point, i] = 0.0
-                I2y[point, i] = 0.0
-                I2z[point, i] = 0.0
-                I3x[point, i] = 0.0
-                I3y[point, i] = 0.0
-                I3z[point, i] = 0.0
-        
-    return [I0x, I0y, I0z, I1x, I1y, I1z, I2x, I2y, I2z, I3x, I3y, I3z]
-
-def calc_flux_param(Ak, bk, wxk, wyk, wzk, I0x, I0y, I0z, I1x, I1y, I1z, I2x, I2y, I2z, I3x, I3y, I3z, numXj, numGroups):
-    F = np.zeros((numXj, numGroups, 5))
-
-    for point in range(0, numXj):
-        for i in range(0, numGroups):
-            if bk[point, i] != 0.0:
-                A = Ak[point, i]
-                b = bk[point, i]
-                wx = wxk[point, i]
-                wy = wyk[point, i]
-                wz = wzk[point, i]
-
-                F1 = A * (I1x[point, i] + wx * I0x[point, i]) * I0y[point, i] * I0z[point, i]
-                F2x = A * (I2x[point, i] + wx**2 * I0x[point, i] + 2 * wx * I1x[point, i]) * I0y[point, i] * I0z[point, i]
-                # F2y = A * (I1x[point, i] + wx * I0x[point, is]) * (I1y[point, i] + wy * I0y[point, i]) * I0z[point, i]
-                F3 = A * ((I3x[point, i] + I0x[point, i] * wx**3 + 3 * I1x[point, i] * wx**2 + 3 * I2x[point, i] * wx) * I0y[point, i] * I0z[point, i] \
-                     + (I2y[point, i] + 2 * wy * I1y[point, i] + wy**2 * I0y[point, i]) * (I1x[point, i] + wx * I0x[point, i]) * I0z[point, i] + \
-                        (I2z[point, i] + 2 * wz * I1z[point, i] + wz**2 * I0z[point, i]) * (I1x[point, i] + wx * I0x[point, i]) * I0y[point, i])
-
-                F[point, i] = np.array([F1, F2x, 0.0, 0.0, F3])
-            else:
-                F[point, i] = np.array([0.0, 0.0, 0.0, 0.0, 0.0])
-
-    return F
-
-@jit(nopython=True)
-def calc_flux_int(num_groups, weights, offsets, x_sample, y_sample, z_sample):
-    # Calculate the flux from samples generated. Requires samples to be placed at locations covering the whole domain for best results.
-    F = np.zeros((num_groups, 5))
-
-    for i in range(0, num_groups): 
-        start_idx = int(offsets[i])
-        end_idx = int(offsets[i+1])
-
-        x_group = x_sample[start_idx:end_idx]
-        y_group = y_sample[start_idx:end_idx]
-        z_group = z_sample[start_idx:end_idx]
-
-        F[i, 0] = np.sum(x_group * weights[start_idx:end_idx])
-        F[i, 1] = np.sum(x_group**2 * weights[start_idx:end_idx])
-        F[i, 2] = np.sum(x_group * y_group * weights[start_idx:end_idx])
-        F[i, 3] = np.sum(x_group * z_group * weights[start_idx:end_idx])
-        ccTc = x_group**3 + y_group**2 * x_group + z_group**2 * x_group
-        F[i, 4] = np.sum(ccTc * weights[start_idx:end_idx])
-        
-    return F
 
 @jit(nopython=True)
 def calc_flux_analytical(lam_cache, bounds_list, num_groups, U_i):
@@ -302,124 +158,6 @@ def minmod3(a, b, c):
 
     return result
 
-def minmod2(a, b):
-    all_positive = (a > 0) & (b > 0)
-    all_negative = (a < 0) & (b < 0)
-    
-    result = np.where(all_positive, np.minimum(a, b),
-            np.where(all_negative, np.maximum(a, b), 0))
-
-    return result
-
-def LF_central1(U_list, F_list, numXj, n_groups, lam):
-    k = np.zeros((numXj, n_groups, 5))
-
-    p = np.arange(1, numXj - 1, 1)
-    for i in range(0, n_groups):
-        # Lax-Freidrichs flux.
-        k[1:numXj - 1, i] = 0.5 * (U_list[p + 1, i] + U_list[p - 1, i]) - 0.5 * lam * (F_list[p + 1, i] - F_list[p - 1, i]) - U_list[p, i]
-
-    return k
-
-def LF_central1_conservative(U_list, F_list, numXj, n_groups, lam):
-    k = np.zeros((numXj, n_groups, 5))
-
-    p = np.arange(1, numXj - 1, 1)
-    for i in range(0, n_groups):
-        f_left = 0.5 * (F_list[p - 1, i] + F_list[p, i]) + 1 / (2 * lam) * (U_list[p - 1, i] - U_list[p, i])
-        f_right = 0.5 * (F_list[p, i] + F_list[p + 1, i]) + 1 / (2 * lam) * (U_list[p, i] - U_list[p + 1, i])
-        k[1:numXj - 1, i] = lam * (f_left - f_right)
-
-    return k
-
-def KT_central2(U_list, F_list, numXj, n_groups, dt, dx, group_bounds, theta,
-                uniform_a_plus, a_plus_scale):
-    # Returns dU/dt and not U^{n+1}. Requires a little different treatment than LF_central1 method.
-    # group_bounds: (n_groups, 6) array [xlo, xhi, ylo, yhi, zlo, zhi] per group.
-    # theta: minmod limiter parameter (see SIMULATION_PARAMS['theta']).
-    # KT dissipation speed (a_plus): controlled by uniform_a_plus / a_plus_scale.
-    #   uniform_a_plus=True (default): a single global value (max |vx| over all
-    #     groups) for every group. The per-group dissipations then telescope in
-    #     the SUMMED (total) flux -> (a/2)(U_total,R - U_total,L), a clean Rusanov
-    #     term consistent with the exact RH balance.
-    #   uniform_a_plus=False: per-group box-max wave speed. In principle this
-    #     breaks the summed-flux telescoping (partition-dependent bias). MEASURED
-    #     2026-07-15 (Ma2 12g dx=0.2, post tau_xx quadrature fix): the feared bias
-    #     did NOT appear -- thickness ~unchanged (0.2694->0.2678 native), downstream
-    #     n_bulk on RH (-0.03%), no drift. The old "per-group drifts" claim was the
-    #     tau_xx artifact, not a_plus. It also does NOT thin the shock: the smearing
-    #     dissipation is dominated by the FAST groups (large box-max), which
-    #     per-group keeps large; it only cuts the (minor) slow-group dissipation.
-    #     So a_plus SHAPE is not the thickness lever. A/B knob (env MGME_APLUS_MODE).
-    #   a_plus_scale: uniform multiplier (<1 reduces ALL groups incl. the dominant
-    #     fast ones while KEEPING the telescoping -> the real thinning lever).
-    k = np.zeros((numXj, n_groups, 5))
-
-    p = np.arange(2, numXj - 2, 1)
-
-    a_glob = float(np.max(np.abs(group_bounds[:, 0:2])))
-
-    for i in range(0, n_groups):
-        if uniform_a_plus:
-            a_plus = a_plus_scale * a_glob
-        else:
-            a_plus = a_plus_scale * max(abs(group_bounds[i, 0]), abs(group_bounds[i, 1]))
-        a_minus = a_plus
-
-        uR_plus = U_list[p + 1, i] - dx/2 * minmod3(theta * (U_list[p + 1, i] - U_list[p, i])/dx, (U_list[p + 2, i] - U_list[p, i])/(2*dx), theta * (U_list[p + 2, i] - U_list[p + 1, i])/dx)
-        uL_plus = U_list[p, i] + dx/2 * minmod3(theta * (U_list[p, i] - U_list[p - 1, i])/dx, (U_list[p + 1, i] - U_list[p - 1, i])/(2*dx), theta * (U_list[p + 1, i] - U_list[p, i])/dx)
-        uR_minus = U_list[p, i] - dx/2 * minmod3(theta * (U_list[p, i] - U_list[p - 1, i])/dx, (U_list[p + 1, i] - U_list[p - 1, i])/(2*dx), theta * (U_list[p + 1, i] - U_list[p, i])/dx)
-        uL_minus = U_list[p - 1, i] + dx/2 * minmod3(theta * (U_list[p - 1, i] - U_list[p - 2, i])/dx, (U_list[p, i] - U_list[p - 2, i])/(2*dx), theta * (U_list[p, i] - U_list[p - 1, i])/dx)
-
-        # Need to evaluate the flux at the recontructed values of U...
-        fR_plus = F_list[p + 1, i] - dx/2 * minmod3(theta * (F_list[p + 1, i] - F_list[p, i])/dx, (F_list[p + 2, i] - F_list[p, i])/(2*dx), theta * (F_list[p + 2, i] - F_list[p + 1, i])/dx)
-        fL_plus = F_list[p, i] + dx/2 * minmod3(theta * (F_list[p, i] - F_list[p - 1, i])/dx, (F_list[p + 1, i] - F_list[p - 1, i])/(2*dx), theta * (F_list[p + 1, i] - F_list[p, i])/dx)
-        fR_minus = F_list[p, i] - dx/2 * minmod3(theta * (F_list[p, i] - F_list[p - 1, i])/dx, (F_list[p + 1, i] - F_list[p - 1, i])/(2*dx), theta * (F_list[p + 1, i] - F_list[p, i])/dx)
-        fL_minus = F_list[p - 1, i] + dx/2 * minmod3(theta * (F_list[p - 1, i] - F_list[p - 2, i])/dx, (F_list[p, i] - F_list[p - 2, i])/(2*dx), theta * (F_list[p, i] - F_list[p - 1, i])/dx)
-
-        H_plus = (fR_plus + fL_plus)/2 - (a_plus/2) * (uR_plus - uL_plus)
-        H_minus = (fR_minus + fL_minus)/2 - (a_minus/2) * (uR_minus - uL_minus)
-
-        k[2:numXj-2, i] = -1/dx * (H_plus - H_minus)
-
-        # --- Conservative boundary-adjacent cells (1 and numXj-2) ----------
-        # The old updates here were a first-order CENTERED difference that did
-        # NOT reuse the interior H-fluxes, so the flux leaving cell 1 (resp.
-        # entering cell numXj-2) disagreed with the neighbouring interior
-        # cell's flux at the SHARED interface -> the domain mass/energy budget
-        # never closed (inflow flux != outflow flux -> steady mass/energy
-        # accumulation -> the shock drifts upstream). Fix: write both cells in
-        # conservative form k = -(H_right - H_left)/dx, where the interior-
-        # facing interface reuses the EXACT same minmod-reconstructed H-flux
-        # the interior loop computes there (so it telescopes), and only the
-        # true boundary interface (inlet 1/2, outlet N-1/2) drops to first-
-        # order (constant) reconstruction -- the ghost has no neighbour for a
-        # slope. With this, sum_cells k*dx = H_inlet - H_outlet exactly.
-
-        # cell 1: interior interface 3/2 (between cells 1 and 2) reuses cell
-        # 2's H_minus reconstruction; inlet interface 1/2 is first-order.
-        uL_32 = U_list[1, i] + dx/2 * minmod3(theta * (U_list[1, i] - U_list[0, i])/dx, (U_list[2, i] - U_list[0, i])/(2*dx), theta * (U_list[2, i] - U_list[1, i])/dx)
-        uR_32 = U_list[2, i] - dx/2 * minmod3(theta * (U_list[2, i] - U_list[1, i])/dx, (U_list[3, i] - U_list[1, i])/(2*dx), theta * (U_list[3, i] - U_list[2, i])/dx)
-        fL_32 = F_list[1, i] + dx/2 * minmod3(theta * (F_list[1, i] - F_list[0, i])/dx, (F_list[2, i] - F_list[0, i])/(2*dx), theta * (F_list[2, i] - F_list[1, i])/dx)
-        fR_32 = F_list[2, i] - dx/2 * minmod3(theta * (F_list[2, i] - F_list[1, i])/dx, (F_list[3, i] - F_list[1, i])/(2*dx), theta * (F_list[3, i] - F_list[2, i])/dx)
-        H_32 = (fR_32 + fL_32)/2 - (a_plus/2) * (uR_32 - uL_32)
-        H_12 = (F_list[1, i] + F_list[0, i])/2 - (a_plus/2) * (U_list[1, i] - U_list[0, i])   # inlet, 1st order
-        k[1, i] = -(H_32 - H_12)/dx
-
-        # cell numXj-2: interior interface N-3/2 (between cells N-3 and N-2)
-        # reuses cell N-3's H_plus reconstruction; outlet interface N-1/2 is
-        # first-order.
-        uL_n = U_list[-3, i] + dx/2 * minmod3(theta * (U_list[-3, i] - U_list[-4, i])/dx, (U_list[-2, i] - U_list[-4, i])/(2*dx), theta * (U_list[-2, i] - U_list[-3, i])/dx)
-        uR_n = U_list[-2, i] - dx/2 * minmod3(theta * (U_list[-2, i] - U_list[-3, i])/dx, (U_list[-1, i] - U_list[-3, i])/(2*dx), theta * (U_list[-1, i] - U_list[-2, i])/dx)
-        fL_n = F_list[-3, i] + dx/2 * minmod3(theta * (F_list[-3, i] - F_list[-4, i])/dx, (F_list[-2, i] - F_list[-4, i])/(2*dx), theta * (F_list[-2, i] - F_list[-3, i])/dx)
-        fR_n = F_list[-2, i] - dx/2 * minmod3(theta * (F_list[-2, i] - F_list[-3, i])/dx, (F_list[-1, i] - F_list[-3, i])/(2*dx), theta * (F_list[-1, i] - F_list[-2, i])/dx)
-        H_n_int = (fR_n + fL_n)/2 - (a_plus/2) * (uR_n - uL_n)                                  # interface N-3/2
-        H_n_out = (F_list[-1, i] + F_list[-2, i])/2 - (a_plus/2) * (U_list[-1, i] - U_list[-2, i])  # outlet, 1st order
-        k[-2, i] = -(H_n_out - H_n_int)/dx
-
-    return k
-
-
 def interface_H(uL, uR, fL, fR, a_plus):
     """KT/Rusanov flux at ONE interface from its reconstructed face states.
 
@@ -430,41 +168,41 @@ def interface_H(uL, uR, fL, fR, a_plus):
 
     H = (fL + fR)/2 - (a_plus/2)(uR - uL). The flux is SINGLE-VALUED at the
     interface, so scattering -H/dx to the left cell and +H/dx to the right
-    cell telescopes exactly (Σ_cells k·dx = H_inlet - H_outlet). This is the
-    reusable primitive M2 will call with overlay-remapped face states at a
-    mismatched-partition seam.
+    cell telescopes exactly (Σ_cells k·dx = H_inlet - H_outlet). The
+    spatially-adaptive partition work (M2) will call this with
+    overlay-remapped face states at a mismatched-partition seam.
     """
     return 0.5 * (fL + fR) - 0.5 * a_plus * (uR - uL)
 
 
-def KT_central2_v2(U_list, F_list, numXj, n_groups, dt, dx, group_bounds, theta,
-                   uniform_a_plus, a_plus_scale):
-    """Interface-loop form of KT_central2 -- behavior-identical to ~1e-13.
+def KT_central2(U_list, F_list, numXj, n_groups, dt, dx, group_bounds, theta):
+    """Second-order Kurganov-Tadmor central scheme; returns dU/dt.
 
-    Computes each interface flux ONCE and scatters -/+ H/dx to its two
-    neighbour cells (single-valued => exact telescoping), instead of the
-    per-cell H_plus/H_minus differencing in KT_central2. Same numerics:
+    Interface loop: each interface flux is computed ONCE (interface_H) and
+    scattered -/+ H/dx to its two neighbour cells, so the flux is
+    single-valued and the update telescopes exactly
+    (sum_cells k*dx = H_inlet - H_outlet).
       - interior interfaces (left-cell L in [1, numXj-3]): theta-minmod slopes,
       - inlet (L=0) and outlet (L=numXj-2): 1st-order (constant) reconstruction,
       - ghost/BC cells 0 and numXj-1 keep k=0 (the BC overwrites them).
-    Dissipation a_plus follows uniform_a_plus / a_plus_scale exactly as in
-    KT_central2. This is the M0 scaffold: it isolates the single-interface
-    flux (interface_H) so M2 can swap in overlay-remapped face states at a
-    mismatched-partition seam without touching the matched-partition path.
+    group_bounds: (n_groups, 6) [xlo, xhi, ylo, yhi, zlo, zhi] per group.
+    theta: minmod limiter parameter (SIMULATION_PARAMS['theta']).
+
+    Dissipation speed a_plus is ONE domain-global value, max |vx| over all
+    group boxes, for every group: the per-group dissipation terms then sum to
+    a clean Rusanov term (a/2)(U_tot,R - U_tot,L) on the total flux, which is
+    independent of the partition. (A per-group box-max a_plus and a uniform
+    multiplier were tried as A/B knobs; neither moved thickness, so both were
+    removed.)
     """
     k = np.zeros((numXj, n_groups, 5))
 
-    a_glob = float(np.max(np.abs(group_bounds[:, 0:2])))
+    a_plus = float(np.max(np.abs(group_bounds[:, 0:2])))
 
     # Interior interfaces indexed by their left-cell L (interface L+1/2).
     L = np.arange(1, numXj - 2)          # 1 .. numXj-3
 
     for i in range(0, n_groups):
-        if uniform_a_plus:
-            a_plus = a_plus_scale * a_glob
-        else:
-            a_plus = a_plus_scale * max(abs(group_bounds[i, 0]), abs(group_bounds[i, 1]))
-
         Ui = U_list[:, i]
         Fi = F_list[:, i]
 
@@ -493,198 +231,25 @@ def KT_central2_v2(U_list, F_list, numXj, n_groups, dt, dx, group_bounds, theta,
     k[-1] = 0.0
     return k
 
-def solve_group_cvxpy(x_sample, y_sample, z_sample, U_i, flux_limit=10.0):
-    # Fallback to CVXPY for ill-conditioned cases
-    try:
-        x = cp.Variable(shape=int(x_sample.size), nonneg=True)
-        obj = cp.Maximize(cp.sum(cp.entr(x)))
-
-        constraints = [
-            cp.sum(x) == U_i[0],
-            cp.sum(cp.multiply(x_sample, x)) == U_i[1],
-            cp.sum(cp.multiply(y_sample, x)) == U_i[2],
-            cp.sum(cp.multiply(z_sample, x)) == U_i[3],
-            cp.sum(cp.multiply(x_sample**2 + y_sample**2 + z_sample**2, x)) == U_i[4]
-        ]
-        
-        prob = cp.Problem(obj, constraints)
-        prob.solve(solver=cp.CLARABEL, verbose=False)
-
-        dual_vals = np.zeros(5)
-        for i in range(5):
-            dual_vals[i] = constraints[i].dual_value
-
-        if x.value is not None and not np.any(np.isnan(x.value)):
-            predicted_flux = np.sum(x_sample * x.value)
-            
-            if np.abs(predicted_flux) < flux_limit:
-                return True, x.value, dual_vals
-            else:
-                return False, None, np.zeros(5)
-        else:
-            return False, None, np.zeros(5)
-    except Exception as e:
-        return False, None, np.zeros(5)
-
-def generate_regular_samples(p, U_i, num_groups, bounds_list, lam_cache_i, n_sigma=4.0, n_fine=31,
-                             analytic_fit=False, lam_fit=None, fit_ok=None):
-    """Per-group maxent fit + sample grid for one cell.
+def generate_regular_samples(U_i, num_groups, bounds_list, lam_fit, fit_ok, n_sigma, n_fine):
+    """One cell's per-group sample grids for collide(), from the maxent fit.
 
     lam_fit / fit_ok: this cell's rows of maxent_batch.fit_cells_analytic,
-    which has already applied the gates below and run the analytic Newton for
-    every cell in one compiled call. When given (analytic_fit only), this
-    function just builds each fitted group's sample grid and renormalises
-    lam[0] onto it.
+    which applies the pre-fit gates (density floor, realizability, mean inside
+    the box) and solves the analytic (erf-moment) dual for every cell in one
+    compiled call. Here each fitted group gets an n_fine^3 grid of midpoint
+    nodes over u +/- n_sigma*sqrt(T), clipped to its box
+    (physics.grid.clipped_sample_window / sample_nodes), and lam[0] is
+    renormalised so the grid weights sum to the group's mass.
+
+    lam_out therefore carries the GRID lam[0] convention: anything that
+    rebuilds w = exp(lam . phi) from it (shock_amr.partition_leaf_moments_per_cell)
+    must use this identical grid. Groups that are not fitted keep zero
+    weights, zero lam and no valid samples.
+
+    Returns (weights, num_valid_samples, lam_out, x, y, z, offsets): flat
+    arrays, group g in [offsets[g], offsets[g+1]).
     """
-    if lam_fit is not None:
-        return _samples_from_fit(U_i, num_groups, bounds_list, lam_fit, fit_ok,
-                                 n_sigma, n_fine)
-    num_valid_samples = np.zeros(num_groups, dtype=np.int64)
-    n_x = 5
-    n_y = 5
-    n_z = 5
-    total = n_x * n_y * n_z
-    lam_out = np.zeros((num_groups, 5))
-
-    weights = np.zeros(n_fine**3 * num_groups)
-    offsets = np.arange(num_groups + 1) * n_fine**3
-    x_sample = np.zeros(n_fine**3 * num_groups)
-    y_sample = np.zeros(n_fine**3 * num_groups)
-    z_sample = np.zeros(n_fine**3 * num_groups)
-
-    rho_floor = THRESHOLDS['cell_rho_floor']
-
-    for i in range(num_groups):
-        start_idx = int(offsets[i])
-        end_idx = int(offsets[i+1])
-
-        # Skip if density too small
-        if U_i[i, 0] <= rho_floor:
-            num_valid_samples[i] = 0
-            weights[start_idx:end_idx] = 0.0
-            continue
-
-        # Realizability gate. The truncated-Maxent dual exists only when the
-        # discriminant mu[4]*mu[0] - sum(mu[1..3]^2) > 0 (equivalently T > 0
-        # before the 1e-10 clamp). Collision-sampling noise on small-mass
-        # groups can drive these moments onto or past the boundary; no
-        # solver — Newton, damped Newton, CVXPY — converges there. Skip
-        # silently and let the next collision/transport step refresh mu.
-        n_i = U_i[i, 0]
-        disc = U_i[i, 4] * n_i - (U_i[i, 1]**2 + U_i[i, 2]**2 + U_i[i, 3]**2)
-        if disc <= 0.0:
-            num_valid_samples[i] = 0
-            weights[start_idx:end_idx] = 0.0
-            continue
-
-        ux  = U_i[i, 1] / n_i
-        uy  = U_i[i, 2] / n_i
-        uz  = U_i[i, 3] / n_i
-
-        # Geometric infeasibility: a truncated Maxwellian over the box
-        # cannot have its mean outside the box. Diagnostics show edge groups
-        # occasionally land here from collision noise (e.g., ux=-6.95 on
-        # box [-15,-7]). Skip; reactivation will pick the group back up.
-        if not (bounds_list[i, 0] <= ux <= bounds_list[i, 1] and
-                bounds_list[i, 2] <= uy <= bounds_list[i, 3] and
-                bounds_list[i, 4] <= uz <= bounds_list[i, 5]):
-            num_valid_samples[i] = 0
-            weights[start_idx:end_idx] = 0.0
-            continue
-
-        success = False
-
-        # Shared window definition (physics/grid). partition_leaf_moments_per_cell
-        # builds the identical window from the same helper — lam[0] below is
-        # normalized to the node sum over THIS grid, so the two must not diverge.
-        window = clipped_sample_window(U_i[i], bounds_list[i], n_sigma)
-        if window is None:
-            num_valid_samples[i] = 0
-            weights[start_idx:end_idx] = 0.0
-            continue
-        xlo, xhi, ylo, yhi, zlo, zhi = window
-
-        if np.all(lam_cache_i[i] == 0):
-            # ──────────── CVXPY ──────────────
-            gx = np.linspace(xlo, xhi, n_x)
-            gy = np.linspace(ylo, yhi, n_y)
-            gz = np.linspace(zlo, zhi, n_z)
-
-            GX, GY, GZ = np.meshgrid(gx, gy, gz, indexing='ij')
-            x_sub = GX.ravel()
-            y_sub = GY.ravel()
-            z_sub = GZ.ravel()
-
-
-            success, solution, dual_vals = solve_group_cvxpy(x_sub, y_sub, z_sub, U_i[i])
-            dual_vals = -dual_vals
-            lam = dual_vals.copy()
-            lam_source = 'cvxpy_seed'
-        else:
-            lam = lam_cache_i[i]
-            lam_source = 'warm_start'
-
-        lam_at_newton_in = lam.copy()
-
-        # ──────────── Newton (project onto grid) ──────────────
-        # Midpoint nodes (see physics.grid.midpoints for why not linspace):
-        # endpoint nodes leave a spurious tau_xx (~1.5% at 7 groups) that shifts
-        # the downstream state off Rankine-Hugoniot. Pairs with n_sigma>=4:
-        # n_sigma=3 clips the perpendicular tails and biases var_x the other
-        # way (~+0.35%); the two errors partially cancelled, so both must be
-        # fixed together.
-        x_slice, y_slice, z_slice = sample_nodes(window, n_fine)
-
-        # Warm-start projection onto the fine 31^3 grid. A stale lam[4]
-        # routinely overshoots exp's argument limit (>709), produces inf
-        # w_init, makes lam[0] = -inf, and solve_group_newton then bails
-        # via its initial-finite-check (returns success=False). The
-        # caller's failure branch handles that path; we just suppress the
-        # numpy RuntimeWarning so it doesn't drown the run log.
-        with np.errstate(over='ignore', invalid='ignore'):
-            if analytic_fit:
-                # Continuous-moment fit over the GROUP box (no sample-grid
-                # quadrature error). The shape lam[1:] is exactly consistent
-                # with calc_flux_analytical -> transport conserves; lam[0] is
-                # then renormalized to the sample-sum convention so collide()'s
-                # weights (and S=-lam.mu) are unchanged. See maxent.py.
-                lam, success, rel_err = solve_group_newton_analytic(
-                    U_i[i], lam, bounds_list[i])
-                w_shape = np.exp(lam[1]*x_slice + lam[2]*y_slice + lam[3]*z_slice +
-                                 lam[4]*(x_slice**2 + y_slice**2 + z_slice**2))
-                ssum = np.sum(w_shape)
-                if success and np.isfinite(ssum) and ssum > 0.0:
-                    lam[0] = np.log(U_i[i, 0]) - np.log(ssum)
-                    solution = np.exp(lam[0]) * w_shape
-                else:
-                    success = False
-                    solution = np.zeros_like(w_shape)
-            else:
-                w_init = np.exp(lam[1]*x_slice + lam[2]*y_slice + lam[3]*z_slice +
-                        lam[4]*(x_slice**2 + y_slice**2 + z_slice**2))
-                lam[0] = np.log(U_i[i, 0]) - np.log(np.sum(w_init))
-                solution, lam, success, rel_err = solve_group_newton(x_slice, y_slice, z_slice, U_i[i], lam)
-
-        if success:
-            weights[start_idx:end_idx] = solution
-            num_valid_samples[i] = np.sum(solution > 1e-12)
-            lam_out[i] = lam
-
-            x_sample[start_idx:end_idx] = x_slice
-            y_sample[start_idx:end_idx] = y_slice
-            z_sample[start_idx:end_idx] = z_slice
-
-        if not success:
-            num_valid_samples[i] = 0
-            weights[start_idx:end_idx] = 0.0
-            lam_out[i] = np.zeros(5)
-
-    return (weights, num_valid_samples, lam_out, x_sample, y_sample, z_sample, offsets)
-
-def _samples_from_fit(U_i, num_groups, bounds_list, lam_fit, fit_ok, n_sigma, n_fine):
-    """Sample-grid half of generate_regular_samples' analytic_fit branch, for
-    lams already solved by fit_cells_analytic (same outputs, same lam[0]
-    renormalisation onto the grid)."""
     num_valid_samples = np.zeros(num_groups, dtype=np.int64)
     lam_out = np.zeros((num_groups, 5))
     weights = np.zeros(n_fine**3 * num_groups)

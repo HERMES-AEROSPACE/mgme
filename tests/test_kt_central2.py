@@ -1,16 +1,21 @@
-"""M0 regression: the interface-loop KT_central2_v2 must reproduce KT_central2.
+"""Regression guard for the shock's KT transport (shock_helper.KT_central2).
 
-The spatially-adaptive velocity-partition plan (agile-drifting-treehouse) rewrites
-transport as a per-interface loop so a mismatched-partition seam can splice in
-overlay-remapped face states. Milestone M0's exit check is that this refactor is
-behavior-identical on the matched (uniform) partition -- i.e. KT_central2_v2 == the
-original KT_central2 to ~1e-13. This test pins that invariant so later milestones
-(M1 masking, M2 mixed-partition flux) can't silently perturb the matched path.
+KT_central2 is the interface-loop form: each interface flux is computed once
+and scattered to its two neighbours. It replaced an older per-cell form
+(H_plus / H_minus differencing) and was checked equal to it to 1e-13 on random
+and real shock fields; that older form has been deleted. data/
+kt_central2_reference.npz holds the interface-loop output, saved while both
+forms existed and still agreed, so this test pins the matched-partition path
+for later milestones (M1 masking, M2 mixed-partition flux).
 """
+import os
+
 import numpy as np
 import pytest
 
-from src.shock_helper import KT_central2, KT_central2_v2
+from src.shock_helper import KT_central2
+
+REF = os.path.join(os.path.dirname(__file__), 'data', 'kt_central2_reference.npz')
 
 
 def _random_case(seed, numXj, n_groups):
@@ -34,31 +39,25 @@ def _random_case(seed, numXj, n_groups):
     return U, F, bounds
 
 
-@pytest.mark.parametrize("uniform_a_plus", [True, False])
 @pytest.mark.parametrize("theta", [1.0, 0.8, 1.5])
 @pytest.mark.parametrize("numXj,n_groups", [(12, 4), (40, 7), (7, 2)])
-def test_interface_loop_matches_legacy(uniform_a_plus, theta, numXj, n_groups):
+def test_matches_frozen_reference(theta, numXj, n_groups):
     U, F, bounds = _random_case(seed=1234, numXj=numXj, n_groups=n_groups)
-    dt, dx, a_plus_scale = 0.005, 0.2, 0.9
-
-    k_old = KT_central2(U, F, numXj, n_groups, dt, dx, bounds, theta,
-                        uniform_a_plus, a_plus_scale)
-    k_new = KT_central2_v2(U, F, numXj, n_groups, dt, dx, bounds, theta,
-                           uniform_a_plus, a_plus_scale)
-
-    assert np.allclose(k_new, k_old, rtol=0.0, atol=1e-13), \
-        "max abs diff = {:.3e}".format(np.max(np.abs(k_new - k_old)))
-    # Ghost/BC cells must stay untouched in both.
-    assert not np.any(k_new[0]) and not np.any(k_new[-1])
+    k = KT_central2(U, F, numXj, n_groups, 0.005, 0.2, bounds, theta)
+    k_ref = np.load(REF)[f'k_{numXj}_{n_groups}_{theta}']
+    assert np.allclose(k, k_ref, rtol=0.0, atol=1e-13), \
+        "max abs diff = {:.3e}".format(np.max(np.abs(k - k_ref)))
+    # Ghost/BC cells carry no transport update.
+    assert not np.any(k[0]) and not np.any(k[-1])
 
 
 def test_telescoping_conservation():
-    """Sum of the interface-loop update over interior cells equals the net
-    boundary flux (inlet - outlet), the property M2 must preserve."""
+    """Sum of the update over interior cells equals the net boundary flux
+    (inlet - outlet), the property M2 must preserve."""
     numXj, n_groups = 30, 5
     U, F, bounds = _random_case(seed=7, numXj=numXj, n_groups=n_groups)
-    dt, dx = 0.005, 0.2
-    k = KT_central2_v2(U, F, numXj, n_groups, dt, dx, bounds, 1.0, True, 1.0)
+    dx = 0.2
+    k = KT_central2(U, F, numXj, n_groups, 0.005, dx, bounds, 1.0)
 
     a = float(np.max(np.abs(bounds[:, 0:2])))
     H_in = 0.5 * (F[0] + F[1]) - 0.5 * a * (U[1] - U[0])

@@ -5,7 +5,6 @@ that U and lam_cache are resized correctly and mass is approximately
 conserved across the partition.
 """
 import numpy as np
-import pytest
 import sys
 import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -16,8 +15,7 @@ from src.amr import VelocityGroup, fit_maxent_weights
 from src.amr.shock_amr import (bounds_list_from_leaves, apply_splits,
                                 apply_coarsens, partition_leaf_moments_per_cell,
                                 _compute_child_bounds)
-from src.physics.grid import calculate_velocity_grid
-from src.shock_helper import ic
+from src.shock_helper import ic_analytic
 
 
 def setup_root_and_ic():
@@ -27,7 +25,6 @@ def setup_root_and_ic():
     CZ_LB, CZ_UB = VELOCITY_SPACE['cz_range']
     numXj = PHYS_SPACE['num_xj']
 
-    cx_vec, cy_vec, cz_vec, cx, cy, cz = calculate_velocity_grid(VELOCITY_SPACE)
     xj_vec = np.linspace(*PHYS_SPACE['xj_range'], numXj)
 
     # Match the driver's nondimensionalization.
@@ -55,13 +52,8 @@ def setup_root_and_ic():
         split_mode=AMR['split_mode'],
     )
 
-    sgb = np.array([[[0, VELOCITY_SPACE['num_cx']],
-                     [0, VELOCITY_SPACE['num_cy']],
-                     [0, VELOCITY_SPACE['num_cz']]]])
-    U0, _ = ic(cx, cy, cz, cx_vec, cy_vec, cz_vec,
-               n_val, u_val, T_val,
-               VELOCITY_SPACE['num_cx'], VELOCITY_SPACE['num_cy'], VELOCITY_SPACE['num_cz'],
-               numXj, 1, sgb)
+    root_box = np.array([[CX_LB, CX_UB, CY_LB, CY_UB, CZ_LB, CZ_UB]])
+    U0 = ic_analytic(n_val, u_val, T_val, numXj, root_box)
     return root, U0.copy(), numXj
 
 
@@ -109,41 +101,39 @@ def test_amr_no_op_with_max_depth_zero():
     print('  max_depth=0 correctly blocks split')
 
 
-def _populate_lam_cache_from_regenerate(U, bounds_list, analytic_fit=None):
-    """Run one round of generate_regular_samples per cell to fill lam_cache.
-    This mirrors what happens inside the joblib step in the real driver
-    and gives partition_leaf_moments_per_cell a properly-normalized lam
-    fit on the same clipped fine grid the partition uses.
+def _populate_lam_cache_from_regenerate(U, bounds_list):
+    """Fit every cell and build its sample grids, as the driver's step
+    does, to fill lam_cache. This gives partition_leaf_moments_per_cell a
+    lam whose lam[0] is normalized on the same clipped fine grid the
+    partition uses.
 
     Grid params come from SIMULATION_PARAMS — the same source apply_splits
     defaults to — so the fit grid and the partition grid cannot drift apart
     here the way they did in the code under test."""
     from src.shock_helper import generate_regular_samples
-    from src.config_1d import SIMULATION_PARAMS
-    if analytic_fit is None:
-        analytic_fit = SIMULATION_PARAMS['analytic_fit']
+    from src.physics.maxent_batch import fit_cells_analytic
+    from src.config_1d import SIMULATION_PARAMS, THRESHOLDS
     numXj, num_groups, _ = U.shape
+    lam_fit, fit_ok = fit_cells_analytic(
+        U, np.zeros_like(U), bounds_list, THRESHOLDS['cell_rho_floor'],
+        SIMULATION_PARAMS['n_sigma'])
     lam_cache = np.zeros((numXj, num_groups, 5))
     for i in range(numXj):
         _, _, lam_out, _, _, _, _ = generate_regular_samples(
-            i, U[i], num_groups, bounds_list, lam_cache[i],
-            n_sigma=SIMULATION_PARAMS['n_sigma'],
-            n_fine=SIMULATION_PARAMS['n_fine'],
-            analytic_fit=analytic_fit)
+            U[i], num_groups, bounds_list, lam_fit[i], fit_ok[i],
+            SIMULATION_PARAMS['n_sigma'], SIMULATION_PARAMS['n_fine'])
         lam_cache[i] = lam_out
     return lam_cache
 
 
-@pytest.mark.parametrize('analytic_fit', [False, True])
-def test_forced_binary_split_resizes_arrays(analytic_fit):
+def test_forced_binary_split_resizes_arrays():
     """With max_depth raised, forcing a split should produce 2 leaves and
     a (numXj, 2, 5) U array.
 
-    Run for both fit paths. analytic_fit=True (the driver's setting) fits the
-    dual to the continuous erf moments over the group box, then renormalizes
-    lam[0] back to the sample-sum convention on the fine grid — so the
-    partition's grid-consistency requirement is identical either way, and both
-    must conserve mass exactly.
+    The fit matches the continuous erf moments over the group box, then
+    lam[0] is renormalized to the sample-sum convention on the fine grid,
+    which is what the partition reconstructs w on, so mass must be conserved
+    exactly.
 
     Mass conservation across the partition is EXACT, not approximate: the
     children's sample nodes are exactly the parent's, partitioned by the
@@ -166,9 +156,8 @@ def test_forced_binary_split_resizes_arrays(analytic_fit):
     # Populate lam_cache the same way the joblib step would — a real
     # Newton fit on the per-cell clipped fine grid.
     bl = bounds_list_from_leaves(leaves)
-    lam_cache = _populate_lam_cache_from_regenerate(U, bl, analytic_fit)
-    print(f'  lam_cache populated (analytic_fit={analytic_fit}), '
-          f'shape={lam_cache.shape}')
+    lam_cache = _populate_lam_cache_from_regenerate(U, bl)
+    print(f'  lam_cache populated, shape={lam_cache.shape}')
 
     leaf.kl_accum = 10.0
     leaf.rate_ema = 1.0

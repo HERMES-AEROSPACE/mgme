@@ -4,18 +4,18 @@
 (cell, group) of a step in one numba call. It is the same algorithm as
 `maxent.solve_group_newton_analytic` (same warm-start recalibration, same
 Newton + backtracking line search, same relative tol / accept_floor), preceded
-by the same gates `shock_helper.generate_regular_samples` applies before it
-fits. It returns lam with the CONTINUOUS lam[0] calibration;
-generate_regular_samples still renormalises lam[0] onto the sample grid, which
-is the convention lam_cache, collide's weights and the AMR split partition use.
+by the pre-fit gates (`_fittable`). It returns lam with the CONTINUOUS lam[0]
+calibration; `shock_helper.generate_regular_samples` then renormalises lam[0]
+onto each group's sample grid, which is the convention lam_cache, collide's
+weights and the AMR split partition use.
 
 Why a separate module: the Python solver costs ~0.7 ms per group, almost all
 interpreter overhead, for what is a 5x5 Newton with ~4-5 iterations. Here it is
 a few microseconds, and one call per step instead of one per group.
 
-Deliberate difference from the Python path: a cold start (lam all zero, i.e.
-step 1, a freshly split child, or a group whose fit failed last step) used to
-seed from a CVXPY solve on a 5^3 grid (~5 ms each). Here it seeds from the
+Deliberate difference from the old per-group Python path (removed): a cold
+start (lam all zero, i.e. step 1, a freshly split child, or a group whose fit
+failed last step) used to seed from a CVXPY solve on a 5^3 grid (~5 ms each). Here it seeds from the
 untruncated Maxwellian (`_maxwellian_seed`), which solve_group_newton_analytic
 already falls back to whenever its warm start is infeasible. The converged lam
 is the same to Newton tolerance; tests/test_maxent_batch.py checks both the
@@ -244,7 +244,7 @@ def newton_analytic(U, lam_in, bd, lam, max_iter, tol, accept_floor):
 
 @njit(cache=True)
 def _fittable(U, bd, rho_floor, n_sigma):
-    """The gates generate_regular_samples applies before fitting a group:
+    """The gates a group must pass before it is fitted:
     density floor, realizability discriminant, mean inside the box, and a
     non-degenerate clipped_sample_window."""
     n = U[0]
@@ -275,7 +275,8 @@ def fit_cells_analytic(U, lam_prev, bounds, rho_floor, n_sigma,
     lam_prev (N, G, 5)  warm starts (lam_cache; all-zero row = cold start)
     bounds   (G, 6)     group boxes
     Returns lam (N, G, 5) with continuous lam[0] calibration, and ok (N, G).
-    Rows with ok False are zero, as generate_regular_samples leaves them.
+    Rows with ok False are zero; generate_regular_samples gives such groups
+    no samples.
     """
     N, G = U.shape[0], U.shape[1]
     lam = np.zeros((N, G, 5))
@@ -295,7 +296,7 @@ def fit_cells_analytic(U, lam_prev, bounds, rho_floor, n_sigma,
 @njit(cache=True)
 def _group_grid(U, bd, lam, n_sigma, n_fine, gx, gy, gz, ex, ey, ez):
     """Sample nodes and separable weight factors of one group's grid, exactly
-    as shock_helper._samples_from_fit builds them (clipped_sample_window +
+    as shock_helper.generate_regular_samples builds them (clipped_sample_window +
     midpoints, lam[0] renormalised to U[0] over the nodes). Fills gx/gy/gz and
     ex/ey/ez so that w[i,j,k] = ex[i]*ey[j]*ez[k]; returns False if the
     weight sum is not finite and positive (the group then has no samples)."""

@@ -28,7 +28,7 @@ from scipy import special
 from ..config_1d import FREESTREAM_PARAMS, SIMULATION_PARAMS, THRESHOLDS, VELOCITY_SPACE
 from ..physics.collide import collide
 from ..physics.maxent_batch import fit_cells_analytic
-from ..shock_helper import _samples_from_fit
+from ..shock_helper import generate_regular_samples
 from .pair_oracle import collide_pair
 
 OMEGA = FREESTREAM_PARAMS['omega']
@@ -52,8 +52,8 @@ def cell_samples(U_cell, bounds):
     """Shock-step sample grids for one cell: (weights, nvalid, x, y, z, offsets, ok)."""
     lam, ok = fit_cells_analytic(U_cell[None], np.zeros((1,) + U_cell.shape), bounds,
                                  RHO_FLOOR, N_SIGMA)
-    w, nv, lam_out, x, y, z, off = _samples_from_fit(U_cell, len(bounds), bounds, lam[0],
-                                                     ok[0], N_SIGMA, N_FINE)
+    w, nv, lam_out, x, y, z, off = generate_regular_samples(U_cell, len(bounds), bounds, lam[0],
+                                                            ok[0], N_SIGMA, N_FINE)
     return w, nv, x, y, z, off, nv > 0
 
 

@@ -267,10 +267,10 @@ def solve_group_newton_analytic(U, lam, bounds, max_iter=50, tol=1e-10,
     dependence: the converged lam reproduces Integral phi exp(lam.phi) dv = U,
     so calc_flux_analytical is exactly consistent and transport conserves.
 
-    `tol` and `accept_floor` are RELATIVE here too (see residual_scale). This
-    is the shock's LIVE path -- SIMULATION_PARAMS['analytic_fit'] defaults to
-    True -- so leaving it on an absolute bound would have left 1-D untouched by
-    the fix. Its exposure is the opposite end from 0-D's: for a fast group ||U||
+    `tol` and `accept_floor` are RELATIVE here too (see residual_scale). The
+    shock's live fit (maxent_batch.fit_cells_analytic) is a compiled copy of
+    this solver and the reference it is tested against, so an absolute bound
+    here would have left 1-D untouched by the fix. Its exposure is the opposite end from 0-D's: for a fast group ||U||
     is energy-dominated, so an absolute norm bound is loose on the DENSITY
     component specifically."""
     import math
@@ -279,8 +279,8 @@ def solve_group_newton_analytic(U, lam, bounds, max_iter=50, tol=1e-10,
     if lam[4] >= 0.0 or not np.all(np.isfinite(lam)):
         lam = _maxwellian_seed(U, bounds)
     else:
-        # Recalibrate lam[0] so the continuous 0th moment ~ U[0]. A cold cvxpy
-        # seed or stale warm-start can carry an uncalibrated lam[0] that makes
+        # Recalibrate lam[0] so the continuous 0th moment ~ U[0]. A stale
+        # warm start can carry an uncalibrated lam[0] that makes
         # A = exp(lam[0]+...) overflow; reset it to a sane scale (or reseed).
         probe = lam.copy(); probe[0] = 0.0
         m_unit, _ = analytic_moments_hessian(probe, bounds)

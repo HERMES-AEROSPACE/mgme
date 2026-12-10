@@ -27,10 +27,12 @@ SIMULATION_PARAMS = {
     'cfl': 0.5,
     't_end': 66.0,
     'alpha': 1.0,
-    # Per-axis sample-grid resolution for the per-cell maxent fit
-    # (generate_regular_samples). Default 31. Raising it shrinks the
-    # fit-vs-erf-flux quadrature mismatch (~1/n_fine) at ~n_fine^3 cost.
-    # With analytic_fit: True, determines collision grid spacing.
+    # Per-axis resolution of each group's sample grid (n_fine^3 midpoint
+    # nodes), which is what collide() draws collision partners from. The
+    # maxent fit itself uses the continuous (erf) moments over the group box
+    # (physics/maxent_batch), so it has no quadrature error at any n_fine;
+    # an earlier sample-sum fit left a ~0.6% downstream RH deficit and was
+    # unstable under the kinetic BC, and was removed.
     'n_fine': 30,
     # Extent of that sample grid, in group thermal speeds: the grid spans
     # u_g +/- n_sigma*sqrt(T_g), clipped to the group box. n_sigma=3 cuts the
@@ -39,22 +41,6 @@ SIMULATION_PARAMS = {
     # sample nodes (see generate_regular_samples) this drives the spurious
     # downstream tau_xx from ~+1.5% to ~+0.14% (7 groups, measured in 0-D).
     'n_sigma': 4.0,
-    # If True, fit the maxent dual to the CONTINUOUS (erf) moments over the
-    # group box instead of the sample sum -> fit-vs-flux mismatch is exactly
-    # zero at any n_fine (the principled cure for the ~0.6% downstream RH
-    # deficit; also cheaper). n_fine then only sets collide()'s sample grid.
-    # 2026-06-29 A/B RESULT: analytic_fit=False is UNSTABLE under the kinetic BC
-    # regardless of the KT wave-speed choice — sample-fit runs diverged (limiter
-    # snowballs, domain E ~2x and climbing) well before t=10, while analytic-on
-    # runs ran clean to t=40. The analytic fit is required for
-    # realizability/stability, not just the ~0.6% RH deficit. The wave-speed
-    # choice (uniform vs per-group a_plus) barely mattered, so it was hardcoded
-    # to uniform in KT_central2 and the knob removed.
-    'analytic_fit': True,
-    # With analytic_fit: solve every cell's maxent Newton in one compiled call
-    # (physics/maxent_batch.fit_cells_analytic, ~100x the per-group Python
-    # solver). Cold starts seed from the Maxwellian instead of CVXPY.
-    'batched_fit': True,
     # Collision operator: 'mc' = sample grids + collide() (Monte Carlo);
     # 'surrogate' = pair-polynomial model (physics/collide_surrogate), trained
     # by collision_table/shock_pair for ONE partition, so it needs
@@ -65,26 +51,6 @@ SIMULATION_PARAMS = {
     # dissipative (TVD), theta=2 is least dissipative (still TVD for the
     # generalized minmod). Lower theta -> smoother, higher -> sharper.
     'theta': 1.0,
-    # Outflow BC mode: 'zerograd' | 'dirichlet' | 'kinetic' (see driver).
-    #   'zerograd'  : U[-1]=U[-2] (the default / safety fallback; under-specified
-    #                 for subsonic outflow -> drifts).
-    #   'dirichlet' : pin all 5 moments to the RH downstream Maxwellian. Arrests
-    #                 the drift but OVER-specifies -> ~10-cell outlet boundary
-    #                 layer. Simple stationary reference.
-    #   'kinetic'   : group-based upwinding BC (needs AMR['force_zero_split']=True).
-    #                 Per group: incoming groups (pointing into the domain) ->
-    #                 equilibrium reservoir (freestream at inlet, RH at outlet);
-    #                 outgoing groups -> zero-gradient. The kinetic-correct BC;
-    #                 pins only the incoming half so it anchors WITHOUT the
-    #                 'dirichlet' boundary layer, and auto-handles supersonic
-    #                 inlet (~all incoming) vs subsonic outlet (mixed). Makes the
-    #                 INLET group-dependent too. Overridable at runtime via env
-    #                 MGME_OUTFLOW. With the tau_xx quadrature fix (midpoint sample
-    #                 nodes + n_sigma=4) the downstream now sits on RH (+-0.3% across
-    #                 Ma2-10) with no drift, so 'kinetic' needs no plateau lever --
-    #                 the former 'matched' reservoir-vs-bulk BC was removed as
-    #                 obsolete (see project_shock_kinetic_bc / project_dsmc_mfp_sync).
-    'outflow_mode': 'kinetic',
 }
 
 # Auto-stop criterion. Runs CANNOT be restarted, so rather than guessing a fixed
@@ -150,11 +116,6 @@ THRESHOLDS = {
 # AMR (velocity-space refinement) parameters. Mirrors config_0d.AMR but
 # tuned for the shock's velocity-space scale. Knob meanings: see config_0d.
 AMR = {
-    # Force a permanent group boundary at vx=0 after the initial splits so no
-    # group straddles zero. Required by outflow_mode='kinetic' (exact
-    # incoming/outgoing classification). Bisection preserves it and coarsening
-    # is off, so it persists for the whole run.
-    'force_zero_split':         True,
     'KL_accum_threshold':       0.01,
     # rate_coarsen_threshold=0 -> `rate_ema < 0` is always False -> coarsening
     # disabled entirely. Restore to 0.0001 for default behavior.
@@ -175,7 +136,7 @@ AMR = {
     # Number of uniform root bisections before the main loop.
     'initial_splits':           2,
     # Fixed partition, no runtime AMR: vx cuts to make at startup (must include
-    # the initial_splits / force_zero_split edges). None = runtime AMR as usual.
+    # the initial_splits edges and the vx=0 cut the driver always makes). None = runtime AMR as usual.
     # Ma3 settles on these 7 groups by step 51 (identical in every run):
     #   [-2.375, 0.0, 0.75, 2.3125, 3.875, 5.4375]
     'fixed_partition_cuts':     None,
@@ -183,9 +144,9 @@ AMR = {
 
 # Master sample grid for the AMR signal machinery (NOT for collide samples).
 # VelocityGroup.set_master_grid populates the per-leaf weights used by
-# accumulate_kl, update_shadows, and coarsen_info_loss. The shock's
-# collide+flux samples are still built per-cell by generate_regular_samples
-# on its own 31^3 clipped grid.
+# accumulate_kl, update_shadows, and coarsen_info_loss. The shock's collide
+# samples are built per cell by generate_regular_samples on its own
+# n_fine^3 clipped grid.
 MASTER_GRID = {
     'bounds':              ((-5.5, 7.0), (-6.5, 6.5), (-6.5, 6.5)),
     'spacing':             (0.01, 1.0, 1.0),

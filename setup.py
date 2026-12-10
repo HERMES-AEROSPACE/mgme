@@ -25,7 +25,6 @@ setup(
         "matplotlib",
         "numba",    # @njit: collide, moments, maxent, shock_helper
         "joblib",   # per-cell parallel step in drivers/boltzmann_shock
-        "cvxpy",    # dual seed in shock_helper.solve_group_cvxpy
     ],
     extras_require={"test": ["pytest"]},
     author="Anthony Chang",
