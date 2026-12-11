@@ -57,10 +57,10 @@ def cell_samples(U_cell, bounds):
     return w, nv, x, y, z, off, nv > 0
 
 
-def mc_rate(U_cell, bounds, n_coll):
+def mc_rate(U_cell, bounds, n_coll, dom=None):
     """What the shock step's collide() returns for this cell, (G, 5)."""
     w, nv, x, y, z, off, _ = cell_samples(U_cell, bounds)
-    out = collide(x, y, z, w, nv, bounds, len(bounds), n_coll, *DOM, None,
+    out = collide(x, y, z, w, nv, bounds, len(bounds), n_coll, *(DOM if dom is None else dom), None,
                   SIGMA_HAT, OMEGA, ALPHA)
     return np.array(out).T
 
@@ -70,7 +70,7 @@ def unit_state(s):
     return np.array([1.0, s[0], 0.0, 0.0, s[1]])
 
 
-def pair_rate_unit(b, c, sb, sc, bounds, n_coll):
+def pair_rate_unit(b, c, sb, sc, bounds, n_coll, dom=None):
     """P^{bc} for unit-density groups with shapes sb, sc: (G, 5), or None if
     either group is not fittable."""
     G = len(bounds)
@@ -84,7 +84,8 @@ def pair_rate_unit(b, c, sb, sc, bounds, n_coll):
     sl = lambda g: slice(off[g], off[g + 1])
     out = collide_pair(x[sl(b)], y[sl(b)], z[sl(b)], w[sl(b)],
                        x[sl(c)], y[sl(c)], z[sl(c)], w[sl(c)],
-                       b, c, bounds, G, n_coll, *DOM, SIGMA_HAT, OMEGA, ALPHA)
+                       b, c, bounds, G, n_coll, *(DOM if dom is None else dom),
+                       SIGMA_HAT, OMEGA, ALPHA)
     return out.T
 
 
@@ -147,12 +148,12 @@ def draw_rows(U, ok, b, c, K, rng, nbins=20):
     return idx[rng.choice(len(idx), size=min(K, len(idx)), replace=False, p=p / p.sum())]
 
 
-def _task(b, c, vb, vc, bounds, n_coll, seed):
+def _task(b, c, vb, vc, bounds, n_coll, seed, dom):
     from ..physics.collide import seed_collide
     seed_collide(seed)
     out = np.full((len(vb), len(bounds), 3), np.nan)
     for k in range(len(vb)):
-        r = pair_rate_unit(b, c, vars_to_shape(vb[k]), vars_to_shape(vc[k]), bounds, n_coll)
+        r = pair_rate_unit(b, c, vars_to_shape(vb[k]), vars_to_shape(vc[k]), bounds, n_coll, dom)
         if r is not None:
             out[k] = r[:, KEEP]
     return out
@@ -175,7 +176,11 @@ def generate(U, bounds, K, n_coll, n_rep, n_jobs, seed=0, chunk=50):
         for s in range(0, len(vb), chunk):
             jobs.append((b, c, s, vb[s:s + chunk], vc[s:s + chunk]))
     seeds = rng.integers(1, 2**31, len(jobs))
-    res = Parallel(n_jobs=n_jobs)(delayed(_task)(b, c, vb, vc, bounds, n_coll, int(sd))
+    # The velocity domain is passed explicitly: joblib workers re-import this
+    # module and would otherwise read config_1d's DEFAULT domain, ignoring any
+    # in-memory config patch of the parent (e.g. a non-default Mach's grid),
+    # and clamp post-collision velocities to the wrong box.
+    res = Parallel(n_jobs=n_jobs)(delayed(_task)(b, c, vb, vc, bounds, n_coll, int(sd), DOM)
                                   for (b, c, s, vb, vc), sd in zip(jobs, seeds))
     for (b, c, s, vb, vc), r in zip(jobs, res):
         data[(b, c)].setdefault('parts', []).append((s, r))
@@ -558,12 +563,15 @@ def main(argv=None):
                             seed=a.seed)
         lo, hi = var_ranges(U, ok)
         save_data(a.out, data, lo, hi, B, K=a.K, n_coll=a.n_coll, t_min=a.t_min,
-                  seed=a.seed, runs=' '.join(a.runs))
+                  seed=a.seed, runs=' '.join(a.runs), dom=np.array(DOM))
         print(f'wrote {a.out}')
         return
 
     from ..physics.collide_surrogate import save_model
     data, lo, hi, B, meta = load_data(a.data)
+    if 'dom' in meta and not np.allclose(meta['dom'], DOM):
+        raise ValueError(f"{a.data} was generated on velocity domain {meta['dom']}, "
+                         f'this process has {DOM}')
     fit = fit_pairs_v3 if a.version == 3 else fit_pairs_v2
     model = fit(data, B, a.deg, lo, hi)
     if a.version == 2:
@@ -571,7 +579,8 @@ def main(argv=None):
     save_model(a.out, model, dict(omega=OMEGA, alpha=ALPHA, sigma_hat=SIGMA_HAT, n_fine=N_FINE,
                                   n_sigma=N_SIGMA, K=meta.get('K', -1),
                                   n_coll_train=meta.get('n_coll', -1),
-                                  train_data=os.path.basename(a.data)))
+                                  train_data=os.path.basename(a.data),
+                                  dom=np.asarray(meta.get('dom', DOM))))
     kinds = np.array([m['kind'] for m in model['pairs'].values()])
     print(f'wrote {a.out}: v{a.version} deg {a.deg}, receivers linear/gain/zero = '
           f'{[(kinds == k).sum() for k in range(3)]}')

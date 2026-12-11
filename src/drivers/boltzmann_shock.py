@@ -363,6 +363,12 @@ def run_simulation():
                          ('n_sigma', SIMULATION_PARAMS['n_sigma'])]:
             if not np.isclose(float(SM[key]), float(val)):
                 raise ValueError(f'surrogate {sur_path}: {key}={float(SM[key])} but run has {val}')
+        # Velocity domain (models trained before it was recorded carry none):
+        # post-collision velocities are clamped to it, so a mismatch silently
+        # starves the tail groups.
+        if 'dom' in SM and not np.allclose(SM['dom'], [CX_LB, CX_UB, CY_LB, CY_UB, CZ_LB, CZ_UB]):
+            raise ValueError(f"surrogate {sur_path}: velocity domain {SM['dom']} but run has "
+                             f'{[CX_LB, CX_UB, CY_LB, CY_UB, CZ_LB, CZ_UB]}')
         SUR_ARGS = model_args(SM)
         print(f'Collision model: surrogate {sur_path}', flush=True)
 
