@@ -44,7 +44,7 @@ from matplotlib.ticker import AutoMinorLocator
 
 from . import compare_dsmc as C
 
-_trap = getattr(np, 'trapezoid', np.trapz)   # np>=2 renamed trapz->trapezoid
+_trap = np.trapezoid if hasattr(np, 'trapezoid') else np.trapz   # np>=2 renamed trapz->trapezoid
 
 # ---- shared paper style, now owned by paper_style.py (identical values).
 # Re-exported here because group_dist.py and plot_thickness_asymmetry.py import

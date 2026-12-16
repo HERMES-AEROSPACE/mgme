@@ -24,7 +24,24 @@ outer groups). Colliders are the groups whose fit is ok with lam4 < 0; a
 group that is not (no samples in collide() either) still receives gain.
 Pairs below 1e-14 of the cell's total pair weight are skipped.
 
-    python -m src.collision_table.slab_shock --model g2s2 --outdir simulation_data_slab/Ma3_7g_g2s2
+    python -m src.collision_table.slab_shock --model s192 --outdir simulation_data_slab/Ma3_7g_s192
+
+Fastest configuration (measured 2026-12-15, Ma3 7g, one pinned core): the
+plain call above takes the original joblib path; for speed add
+
+    --fast --dtype float32 --series --quiet-thr 3e-3 --quiet-skip-fit --tail-cut 40 --loss-n 6
+
+Ma3 7g s192: 185 s CPU against 418 s for DSMC, thickness +4.34% vs DSMC
+(within 0.1 pt of the all-active run). Ma3 12g (--cuts=-2.375,-1.1875,0,0.375,
+0.75,1.53125,2.3125,3.09375,3.875,4.65625,5.4375): 519 s, +0.37%.
+  --fast         batched numba step (slab_fast), single process
+  --dtype        float32 network weights (rates move by ~3e-6 of scale)
+  --series       power-series tilt, ~3 Newton iterations
+  --quiet-thr    M1 quiet cells (slab_quiet); 3e-3 costs ~+0.1 pt thickness,
+                 3e-4 is exact but saves little, 1e-2 is wrong (shock moves)
+  --quiet-skip-fit  quiet cells reuse the one-group multipliers (~1%)
+  --tail-cut 40  skip gain sub-panels below e^-40 of the pair peak (exact to 1e-13)
+  --loss-n 6     6-point Gauss loss panels (7e-8 of own loss; 4 is too coarse)
 """
 import argparse
 import json
@@ -147,7 +164,7 @@ def slab_rates_chunk(U, lam, ok, bounds, omega, sigma_hat, tag, mode, rho_floor)
 
 # ------------------------------------------------------------------ driver
 
-def run(model='g2s2', cuts=CUTS_7G, outdir='simulation_data_slab/Ma3_7g', t_end=None, max_steps=0,
+def run(model='s192', cuts=CUTS_7G, outdir='simulation_data_slab/Ma3_7g', t_end=None, max_steps=0,
         n_jobs=64, chunk=4, fast=False, dtype='float64', series=False, quiet_thr=0.0, quiet_buffer=0, quiet_skip_fit=False,
         ic='cos', ic_width=1.6, tail_cut=0.0, loss_n=8):
     P = shock_setup(ic, ic_width)
@@ -291,7 +308,7 @@ def run(model='g2s2', cuts=CUTS_7G, outdir='simulation_data_slab/Ma3_7g', t_end=
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument('--model', default='g2s2', help="network tag, or 'exact' (exact gain labels)")
+    ap.add_argument('--model', default='s192', help="network tag, or 'exact' (exact gain labels)")
     ap.add_argument('--cuts', default=None, help='comma-separated interior vx cuts (default: Ma3 7g)')
     ap.add_argument('--outdir', default='simulation_data_slab/Ma3_7g')
     ap.add_argument('--t-end', type=float, default=None)

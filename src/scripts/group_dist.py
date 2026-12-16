@@ -307,7 +307,7 @@ def main():
         # Area-normalize the MGME marginal to a unit-area pdf (∫f dvx = 1) so its
         # SHAPE is comparable to the DSMC pdf; scale the per-group decomposition
         # by the same factor so the groups still sum to the (normalized) total.
-        _trapz = getattr(np, 'trapezoid', np.trapz)
+        _trapz = np.trapezoid if hasattr(np, 'trapezoid') else np.trapz
         area = float(_trapz(f_total, VX_GRID))
         scale = 1.0 / area if area > 0 else 1.0
         # Half-open clipping makes the groups a PARTITION of vx, so each f_g
