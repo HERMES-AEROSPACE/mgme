@@ -187,6 +187,8 @@ def run(cfg=None, outdir='simulation_data_couette', verbose=True, max_steps=0):
             json.dump(dict(cfg, dt=dt, dx=dx), f, indent=2, default=float)
         np.save(os.path.join(outdir, 'U0.npy'), U)
 
+    # Upwind needs a flux for unfitted groups (zero would trap their mass).
+    upwind = sp.get('flux', 'kt') == 'upwind'
     hist = {k: [] for k in ('t', 'mass', 'py', 'e', 'Pxy_L', 'Pxy_R', 'Q_L', 'Q_R',
                             'qw_L', 'qw_R', 'n_fail')}
     wall_t0 = time.perf_counter()
@@ -198,8 +200,8 @@ def run(cfg=None, outdir='simulation_data_couette', verbose=True, max_steps=0):
         # 2. Ghosts (they feed only the first interior slopes), from this
         #    step's wall-adjacent cells; a diffuse ghost needs cell 1's flux for
         #    n_w. Then refit just the two ghost rows.
-        F1L = calc_flux_analytical(lam_fit[1], bounds, G, U[1], True)
-        F1R = calc_flux_analytical(lam_fit[-2], bounds, G, U[-2], True)
+        F1L = calc_flux_analytical(lam_fit[1], bounds, G, U[1], True, upwind)
+        F1R = calc_flux_analytical(lam_fit[-2], bounds, G, U[-2], True, upwind)
         U[0] = wall_L.ghost_state(U[1], U[2], F1L)
         U[-1] = wall_R.ghost_state(U[-2], U[-3], F1R)
         gi = [0, numXj - 1]
@@ -225,7 +227,7 @@ def run(cfg=None, outdir='simulation_data_couette', verbose=True, max_steps=0):
         # 4. Group fluxes (py on), ghosts included for the slopes.
         F = np.empty_like(U)
         for i in range(numXj):
-            F[i] = calc_flux_analytical(lam_fit[i], bounds, G, U[i], True)
+            F[i] = calc_flux_analytical(lam_fit[i], bounds, G, U[i], True, upwind)
 
         # 5-6. Wall fluxes, transport, update.
         H_L = wall_L.flux(F[1])

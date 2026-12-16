@@ -51,6 +51,10 @@ SIMULATION_PARAMS = {
     # dissipative (TVD), theta=2 is least dissipative (still TVD for the
     # generalized minmod). Lower theta -> smoother, higher -> sharper.
     'theta': 1.0,
+    # Interface flux in KT_central2: 'kt' (Rusanov with one global a_plus =
+    # max|vx|) or 'upwind' (each group's reconstructed flux from its upwind
+    # side; exact for sign-definite groups, see KT_central2). MGME_FLUX overrides.
+    'flux': 'kt',
 }
 
 # Auto-stop criterion. Runs CANNOT be restarted, so rather than guessing a fixed

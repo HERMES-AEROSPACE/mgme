@@ -42,8 +42,9 @@ def split(d, frac=0.6, ghost='kinetic', comp=2):
         U = np.load(os.path.join(d, f'U{s}.npy'))
         N = len(U)
         lam, ok = fit_cells_analytic(U, np.zeros_like(U), b, sp['rho_floor'], sp['n_sigma'])
-        F1L = calc_flux_analytical(lam[1], b, G, U[1], True)
-        F1R = calc_flux_analytical(lam[-2], b, G, U[-2], True)
+        fb = sp.get('flux', 'kt') == 'upwind'       # the driver's fallback rule
+        F1L = calc_flux_analytical(lam[1], b, G, U[1], True, fb)
+        F1R = calc_flux_analytical(lam[-2], b, G, U[-2], True, fb)
         # The saved ghosts are from the step's start; rebuild them with the
         # rule the run used: 'kinetic' (the driver's) or 'mirror' (runs made
         # before the 2026-12-15 ghost fix).
@@ -54,7 +55,7 @@ def split(d, frac=0.6, ghost='kinetic', comp=2):
             U[0] = L.ghost_state(U[1], U[2], F1L)
             U[-1] = R.ghost_state(U[-2], U[-3], F1R)
         lam, ok = fit_cells_analytic(U, np.zeros_like(U), b, sp['rho_floor'], sp['n_sigma'])
-        F = np.array([calc_flux_analytical(lam[i], b, G, U[i], True) for i in range(N)])
+        F = np.array([calc_flux_analytical(lam[i], b, G, U[i], True, fb) for i in range(N)])
         HL, HR = L.flux(F[1]), R.flux(F[-2])
         Z = np.zeros((G, 5))
         kc = KT_central2(np.zeros_like(U), F, N, G, 0.0, dx, b, sp['theta'], H_left=HL, H_right=HR)

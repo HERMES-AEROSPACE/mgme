@@ -21,7 +21,7 @@ import re
 
 import numpy as np
 from matplotlib import pyplot as plt
-from scipy.interpolate import interp1d
+from scipy.interpolate import CubicSpline, interp1d
 
 from ..config_1d import CONSTANTS, FREESTREAM_PARAMS, PHYS_SPACE
 
@@ -376,10 +376,27 @@ def _center_on_half(x, rho_norm):
     return x - float(f(0.5))
 
 
-def inverse_thickness(x, rho_norm):
-    """max|d(rho_norm)/dx| in the x units supplied (= lam_alsmeyer/delta)."""
-    g = np.abs(np.gradient(rho_norm, x))[2:-2]
-    return float(g.max())
+def inverse_thickness(x, rho_norm, method='raw'):
+    """max|d(rho_norm)/dx| in the x units supplied (= lam_alsmeyer/delta).
+
+    method='raw' (default, what every published number used): central
+    differences, max over the nodes. That reads LOW by O((dx/delta)^2) plus
+    the peak falling between nodes: measured on one 601-cell MGME profile
+    sampled at coarser spacing, -0.31% at 301 nodes and -1.16% at 151
+    (delta/dx ~ 14); DSMC's dsmc.dat (delta/dx ~ 12.7) reads ~1% low the same
+    way, so MGME-151 vs DSMC roughly cancel, but a finer MGME grid does not.
+    method='spline': max |d/dx| of a cubic spline through the nodes, on a 20x
+    finer grid: -0.06% at 151 nodes, and the 8-seed Ma3 DSMC scatter only
+    goes 0.49% -> 0.56%, so it does not amplify DSMC noise materially.
+    Both skip two nodes at each end."""
+    if method == 'raw':
+        g = np.abs(np.gradient(rho_norm, x))[2:-2]
+        return float(g.max())
+    if method != 'spline':
+        raise ValueError(f"method must be 'raw' or 'spline', not {method!r}")
+    cs = CubicSpline(x, rho_norm)
+    xf = np.linspace(x[2], x[-3], 20 * (len(x) - 5) + 1)
+    return float(np.abs(cs(xf, 1)).max())
 
 
 # ----------------------------------------------------------------- main
@@ -429,6 +446,11 @@ def main():
           f'   [REPORT] rel vs DSMC = {100*(inv_m-inv_d)/inv_d:+.2f}%')
     print(f'    MGME (own-bulk norm) = {inv_m_bulk:.4f}  -> delta = {1/inv_m_bulk:.3f}'
           f'   rel = {100*(inv_m_bulk-inv_d)/inv_d:+.2f}%  (drift-inflated; not reported)')
+    # Same comparison with the spline metric (no node-sampling bias on either side).
+    inv_m_s = inverse_thickness(xm, nm_RH, 'spline')
+    inv_d_s = inverse_thickness(xd, nd, 'spline')
+    print(f'    spline metric: DSMC = {inv_d_s:.4f}, MGME = {inv_m_s:.4f}'
+          f'   [SPLINE] rel vs DSMC = {100*(inv_m_s-inv_d_s)/inv_d_s:+.2f}%')
 
     # Density and temperature on a SINGLE axes: both are normalized to [0,1]
     # (own-asymptote for MGME, analytic-RH for DSMC), so they share a y-scale.

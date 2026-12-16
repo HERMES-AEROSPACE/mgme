@@ -65,8 +65,9 @@ SIMULATION_PARAMS = {
     'cfl': 0.5,           # dt = cfl * min(collision time, dx / max|vx|)
     't_end': 200.0,
     'theta': 1.0,         # KT minmod limiter
-    'flux': 'kt',         # interior flux: 'kt' (Rusanov, global a = max|vx|) or
-                          # 'upwind' (per group; ~7x less numerical shear viscosity, estimated)
+    'flux': 'upwind',     # interior flux: 'upwind' (per group) or 'kt' (Rusanov,
+                          # global a = max|vx|). Measured Kn 0.1 4g: KT's dissipation
+                          # carried 7% of the shear at the wall, upwind 2.3%.
     'rho_floor': 1e-5,    # per-(cell, group) fit density floor
     'ic': 'rest',         # 'rest' (uniform Maxwellian at rest) or 'linear'
                           # (uy linear between the wall velocities; shortens the transient)

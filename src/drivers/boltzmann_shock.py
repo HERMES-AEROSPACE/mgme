@@ -320,7 +320,7 @@ def run_simulation():
         # transported state. lam[0] is ignored (A comes from U_i[g,0]); a
         # group whose fit failed this step has lam_out = 0 and contributes no
         # flux.
-        flux = calc_flux_analytical(lam_out, bounds_list, num_groups, U_i)
+        flux = calc_flux_analytical(lam_out, bounds_list, num_groups, U_i, False, FLUX == 'upwind')
         _t3 = time.perf_counter()
         # Per-cell wall times (s): sample grids, collide, flux.
         return i, coll, flux, lam_out, (_t1 - _t0, _t2 - _t1, _t3 - _t2, 0.0)
@@ -348,6 +348,12 @@ def run_simulation():
     # pair-polynomial model of physics/collide_surrogate, trained for ONE fixed
     # partition). MGME_COLLISION / MGME_SURROGATE override the config.
     COLL_MODEL = os.environ.get('MGME_COLLISION', SIMULATION_PARAMS.get('collision_model', 'mc'))
+    # Interface flux: 'kt' (Rusanov, global a_plus) or 'upwind' (per group,
+    # needs the vx = 0 cut made above). MGME_FLUX overrides the config.
+    # Upwind also turns on calc_flux_analytical's fallback flux for unfitted
+    # groups (zero flux would trap their mass; see its docstring).
+    FLUX = os.environ.get('MGME_FLUX', SIMULATION_PARAMS.get('flux', 'kt'))
+    print(f'Interface flux: {FLUX}', flush=True)
     SURROGATE = COLL_MODEL == 'surrogate'
     n_clamp_total = 0
     if SURROGATE:
@@ -468,7 +474,8 @@ def run_simulation():
             n_clamp_total += n_clamp
             _c1 = time.perf_counter()
             for i in range(numXj):
-                F1[i] = calc_flux_analytical(lam_fit[i], bounds_list, num_groups, U[i])
+                F1[i] = calc_flux_analytical(lam_fit[i], bounds_list, num_groups, U[i], False,
+                                             FLUX == 'upwind')
             lam_cache = lam_fit
             cell_t[1:3] = (_c1 - _c0, time.perf_counter() - _c1)
             step_dt = ()
@@ -504,7 +511,7 @@ def run_simulation():
 
         # 5. Transport on the same partition.
         _P5 = time.perf_counter()
-        k1_f = KT_central2(U, F1, numXj, num_groups, dt, dx, bounds_list, theta)
+        k1_f = KT_central2(U, F1, numXj, num_groups, dt, dx, bounds_list, theta, flux=FLUX)
 
         U += (k1_f + k1_c) * dt
 

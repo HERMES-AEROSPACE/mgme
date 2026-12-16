@@ -70,19 +70,50 @@ def ic_analytic(n_val, u_val, T_val, numXj, leaf_bounds):
 
 
 @jit(nopython=True)
-def calc_flux_analytical(lam_cache, bounds_list, num_groups, U_i, transverse=False):
+def _fallback_flux(U, xlo, xhi, transverse, out):
+    """Advective x-flux u_c U of a group with mass but no usable fit, where
+    u_c = its mean vx clamped into its box [xlo, xhi]. Exact mass flux
+    whenever the mean is inside the box. The clamp matters: such groups are
+    often tiny with noise-dominated moments (measured, Ma7: n ~ 1e-12 with
+    ux ~ 7.5e3 in a box spanning -4.6..-2.3), and an unclamped Euler flux
+    overflowed; it also gives the flux the box's sign, which upwinding
+    assumes."""
+    n = U[0]
+    if not n > 1e-30:          # also skips denormals
+        return
+    uc = min(max(U[1] / n, xlo), xhi)
+    out[0] = uc * n
+    out[1] = uc * U[1]
+    if transverse:
+        out[2] = uc * U[2]
+    out[4] = uc * U[4]
+
+
+@jit(nopython=True)
+def calc_flux_analytical(lam_cache, bounds_list, num_groups, U_i, transverse=False,
+                         fallback=False):
     """Per-group x-flux of [n, px, py, pz, e] from each group's maxent fit.
 
     transverse=False (the shock) leaves the py/pz fluxes at zero: by planar
     symmetry they vanish, so carrying them only transports noise. Couette
     needs py, so transverse=True computes the py flux; pz stays zero (no
     z-shear in a 1-D wall problem).
+
+    fallback=False gives a group with no usable fit (lam[4] >= 0, i.e. the
+    fit failed; density below 1e-5; mean outside its box) ZERO flux. That is
+    harmless under the KT flux, whose a_plus (U_R - U_L) term still diffuses
+    the group, but under flux='upwind' such a group receives mass from its
+    upwind neighbour and never passes it on: measured, a Ma7 12g tail group
+    whose mean sat just below its box grew 0.13 -> 0.32 in one cell. With
+    fallback=True it gets _fallback_flux (advection at its box-clamped mean).
     """
     flux = np.zeros((num_groups, 5))
 
     for g in range(num_groups):
         lam = lam_cache[g]
         if lam[4] >= 0.0 or U_i[g, 0] < 1e-5:
+            if fallback:
+                _fallback_flux(U_i[g], bounds_list[g, 0], bounds_list[g, 1], transverse, flux[g])
             continue
 
         beta = -lam[4]
@@ -142,6 +173,8 @@ def calc_flux_analytical(lam_cache, bounds_list, num_groups, U_i, transverse=Fal
 
         # Skip if mean velocity is outside group bounds (erf_x/y/z ≈ 0 → I0 = 0)
         if I0x <= 0.0 or I0y <= 0.0 or I0z <= 0.0:
+            if fallback:
+                _fallback_flux(U_i[g], bounds_list[g, 0], bounds_list[g, 1], transverse, flux[g])
             continue
 
         # A from known density
@@ -243,13 +276,17 @@ def KT_central2(U_list, F_list, numXj, n_groups, dt, dx, group_bounds, theta,
         Fi = F_list[:, i]
 
         # --- interior interfaces (2nd-order minmod reconstruction) ----------
-        uL = Ui[L]   + dx/2 * minmod3(theta*(Ui[L]-Ui[L-1])/dx,   (Ui[L+1]-Ui[L-1])/(2*dx), theta*(Ui[L+1]-Ui[L])/dx)
-        uR = Ui[L+1] - dx/2 * minmod3(theta*(Ui[L+1]-Ui[L])/dx,   (Ui[L+2]-Ui[L])/(2*dx),   theta*(Ui[L+2]-Ui[L+1])/dx)
-        fL = Fi[L]   + dx/2 * minmod3(theta*(Fi[L]-Fi[L-1])/dx,   (Fi[L+1]-Fi[L-1])/(2*dx), theta*(Fi[L+1]-Fi[L])/dx)
-        fR = Fi[L+1] - dx/2 * minmod3(theta*(Fi[L+1]-Fi[L])/dx,   (Fi[L+2]-Fi[L])/(2*dx),   theta*(Fi[L+2]-Fi[L+1])/dx)
         if flux == 'upwind':
-            H_int = fL if pos[i] else fR
+            # Only the upwind-side flux reconstruction is needed (no U at all).
+            if pos[i]:
+                H_int = Fi[L]   + dx/2 * minmod3(theta*(Fi[L]-Fi[L-1])/dx,   (Fi[L+1]-Fi[L-1])/(2*dx), theta*(Fi[L+1]-Fi[L])/dx)
+            else:
+                H_int = Fi[L+1] - dx/2 * minmod3(theta*(Fi[L+1]-Fi[L])/dx,   (Fi[L+2]-Fi[L])/(2*dx),   theta*(Fi[L+2]-Fi[L+1])/dx)
         else:
+            uL = Ui[L]   + dx/2 * minmod3(theta*(Ui[L]-Ui[L-1])/dx,   (Ui[L+1]-Ui[L-1])/(2*dx), theta*(Ui[L+1]-Ui[L])/dx)
+            uR = Ui[L+1] - dx/2 * minmod3(theta*(Ui[L+1]-Ui[L])/dx,   (Ui[L+2]-Ui[L])/(2*dx),   theta*(Ui[L+2]-Ui[L+1])/dx)
+            fL = Fi[L]   + dx/2 * minmod3(theta*(Fi[L]-Fi[L-1])/dx,   (Fi[L+1]-Fi[L-1])/(2*dx), theta*(Fi[L+1]-Fi[L])/dx)
+            fR = Fi[L+1] - dx/2 * minmod3(theta*(Fi[L+1]-Fi[L])/dx,   (Fi[L+2]-Fi[L])/(2*dx),   theta*(Fi[L+2]-Fi[L+1])/dx)
             H_int = interface_H(uL, uR, fL, fR, a_plus)
 
         k[L,   i] -= H_int / dx          # flux leaves each left cell

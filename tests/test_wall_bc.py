@@ -237,3 +237,29 @@ def test_kt_wall_override_telescopes():
     assert np.allclose(net, HL - HR, rtol=0, atol=1e-13)
     assert abs(net[:, 0].sum()) < 1e-13
     assert not np.any(k[0]) and not np.any(k[-1])
+
+
+def test_fallback_flux_for_unfitted_groups():
+    """fallback=True gives a group with no fit the advective flux at its mean
+    clamped into its box (exact mass flux when the mean is inside); fitted
+    groups are unchanged, and fallback=False keeps the old zero flux."""
+    n, u, T = 1.2, (0.3, 0.5, 0.0), 0.7
+    bounds = _bounds()
+    mu, F = _maxwellian_cell(n, u, T, bounds)
+    beta = 1.0 / T
+    lam = np.tile([0.0, 2 * beta * u[0], 2 * beta * u[1], 0.0, -beta], (len(bounds), 1))
+    lam[2] = 0.0                                   # group 2: "fit failed"
+    off = calc_flux_analytical(lam, bounds, len(bounds), mu, True, False)
+    on = calc_flux_analytical(lam, bounds, len(bounds), mu, True, True)
+    assert not np.any(off[2])
+    keep = [g for g in range(len(bounds)) if g != 2 and mu[g, 0] >= 1e-5]
+    assert np.array_equal(on[keep], off[keep])
+    m = mu[2]
+    uc = min(max(m[1] / m[0], bounds[2, 0]), bounds[2, 1])     # mean clamped into the box
+    assert np.allclose(on[2], [uc * m[0], uc * m[1], uc * m[2], 0.0, uc * m[4]], rtol=1e-12)
+    # A tiny group with a wild mean is clamped, not extrapolated.
+    junk = mu.copy(); junk[2] = [1e-12, 7.5e-9, 0.0, 0.0, 1e-12]
+    f = calc_flux_analytical(lam, bounds, len(bounds), junk, True, True)[2]
+    assert np.isfinite(f).all() and np.isclose(f[0], bounds[2, 1] * 1e-12)
+    # Group 0 sits below the 1e-5 density floor: it now gets a flux too.
+    assert mu[0, 0] < 1e-5 and np.isclose(on[0, 0], mu[0, 1], rtol=1e-12)
