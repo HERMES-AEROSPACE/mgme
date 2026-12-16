@@ -64,3 +64,34 @@ def test_telescoping_conservation():
     H_out = 0.5 * (F[-2] + F[-1]) - 0.5 * a * (U[-1] - U[-2])
     net = (k[1:-1].sum(axis=0)) * dx          # Σ interior k · dx
     assert np.allclose(net, H_in - H_out, rtol=0.0, atol=1e-12)
+
+
+def _signed_bounds(n_groups):
+    """Like _random_case's bounds but with a cut at vx = 0 (n_groups even)."""
+    xedges = np.linspace(-6.0, 6.0, n_groups + 1)
+    b = np.zeros((n_groups, 6))
+    b[:, 0], b[:, 1] = xedges[:-1], xedges[1:]
+    b[:, 2] = b[:, 4] = -8.0
+    b[:, 3] = b[:, 5] = 8.0
+    return b
+
+
+def test_upwind_telescopes_and_uses_upwind_side():
+    numXj, n_groups, dx = 30, 6, 0.2
+    U, F, _ = _random_case(seed=11, numXj=numXj, n_groups=n_groups)
+    b = _signed_bounds(n_groups)
+    k = KT_central2(U, F, numXj, n_groups, 0.005, dx, b, 1.0, flux='upwind')
+    pos = b[:, 0] >= 0.0
+    H_in = np.where(pos[:, None], F[0], F[1])
+    H_out = np.where(pos[:, None], F[-2], F[-1])
+    assert np.allclose(k[1:-1].sum(axis=0) * dx, H_in - H_out, rtol=0.0, atol=1e-12)
+    # Constant F: every interface flux equals it, so the interior update is 0.
+    Fc = np.broadcast_to(F[5], F.shape).copy()
+    k = KT_central2(U, Fc, numXj, n_groups, 0.005, dx, b, 1.0, flux='upwind')
+    assert np.allclose(k, 0.0, atol=1e-13)
+
+
+def test_upwind_refuses_straddling_group():
+    U, F, b = _random_case(seed=1, numXj=10, n_groups=3)     # middle group spans vx = 0
+    with pytest.raises(ValueError, match='sign-definite'):
+        KT_central2(U, F, 10, 3, 0.005, 0.2, b, 1.0, flux='upwind')

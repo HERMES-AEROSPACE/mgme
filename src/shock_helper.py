@@ -70,7 +70,14 @@ def ic_analytic(n_val, u_val, T_val, numXj, leaf_bounds):
 
 
 @jit(nopython=True)
-def calc_flux_analytical(lam_cache, bounds_list, num_groups, U_i):
+def calc_flux_analytical(lam_cache, bounds_list, num_groups, U_i, transverse=False):
+    """Per-group x-flux of [n, px, py, pz, e] from each group's maxent fit.
+
+    transverse=False (the shock) leaves the py/pz fluxes at zero: by planar
+    symmetry they vanish, so carrying them only transports noise. Couette
+    needs py, so transverse=True computes the py flux; pz stays zero (no
+    z-shear in a 1-D wall problem).
+    """
     flux = np.zeros((num_groups, 5))
 
     for g in range(num_groups):
@@ -142,7 +149,8 @@ def calc_flux_analytical(lam_cache, bounds_list, num_groups, U_i):
 
         flux[g, 0] = A * I1x * I0y * I0z
         flux[g, 1] = A * I2x * I0y * I0z
-        flux[g, 2] = 0.0#A * I1x * I1y * I0z
+        if transverse:
+            flux[g, 2] = A * I1x * I1y * I0z
         flux[g, 3] = 0.0#A * I1x * I0y * I1z
         flux[g, 4] = A * (I3x * I0y * I0z + I1x * I2y * I0z + I1x * I0y * I2z)
 
@@ -175,7 +183,8 @@ def interface_H(uL, uR, fL, fR, a_plus):
     return 0.5 * (fL + fR) - 0.5 * a_plus * (uR - uL)
 
 
-def KT_central2(U_list, F_list, numXj, n_groups, dt, dx, group_bounds, theta):
+def KT_central2(U_list, F_list, numXj, n_groups, dt, dx, group_bounds, theta,
+                H_left=None, H_right=None, flux='kt'):
     """Second-order Kurganov-Tadmor central scheme; returns dU/dt.
 
     Interface loop: each interface flux is computed ONCE (interface_H) and
@@ -194,7 +203,34 @@ def KT_central2(U_list, F_list, numXj, n_groups, dt, dx, group_bounds, theta):
     independent of the partition. (A per-group box-max a_plus and a uniform
     multiplier were tried as A/B knobs; neither moved thickness, so both were
     removed.)
+
+    H_left / H_right: optional (n_groups, 5) fluxes that REPLACE the inlet /
+    outlet interface flux (a wall, see wall_bc.WallBC.flux). Closed domains
+    need this: the Rusanov flux through a ghost state leaks mass unless the
+    ghost reproduces the wall's emitted flux exactly. The ghosts still feed
+    the cell-1 / cell-(N-2) slopes. None keeps the ghost-state flux.
+
+    flux: 'kt' (default, the Rusanov form above) or 'upwind'. Upwind takes
+    each group's reconstructed flux from its upwind side: fL for a group in
+    vx >= 0, fR for one in vx <= 0 (first order fL/fR = F[L]/F[L+1] at the
+    two boundary interfaces). It needs every group sign-definite in vx
+    (raises otherwise). Why it is the right flux for such a group: its maxent
+    flux Jacobian is A B^-1 with A = int vx phi phi^T f, B = int phi phi^T f,
+    whose eigenvalues are Rayleigh quotients, i.e. weighted averages of vx
+    over the box, so all of the group's characteristic speeds share the
+    box's sign. Its dissipation is (1/2)|v_g| (U_R - U_L), the group's own
+    transport speed, instead of the global a_plus. Measured on 4-group
+    Couette (Kn 0.1): the dissipation share of the shear drops ~7x. Same
+    stability limit (dx / max|vx|), and the update still telescopes.
     """
+    if flux not in ('kt', 'upwind'):
+        raise ValueError(f"flux must be 'kt' or 'upwind', not {flux!r}")
+    if flux == 'upwind':
+        pos = group_bounds[:, 0] >= 0.0
+        neg = group_bounds[:, 1] <= 0.0
+        if not np.all(pos | neg):
+            raise ValueError("flux='upwind' needs every group sign-definite in vx "
+                             "(a cut at vx = 0)")
     k = np.zeros((numXj, n_groups, 5))
 
     a_plus = float(np.max(np.abs(group_bounds[:, 0:2])))
@@ -211,18 +247,29 @@ def KT_central2(U_list, F_list, numXj, n_groups, dt, dx, group_bounds, theta):
         uR = Ui[L+1] - dx/2 * minmod3(theta*(Ui[L+1]-Ui[L])/dx,   (Ui[L+2]-Ui[L])/(2*dx),   theta*(Ui[L+2]-Ui[L+1])/dx)
         fL = Fi[L]   + dx/2 * minmod3(theta*(Fi[L]-Fi[L-1])/dx,   (Fi[L+1]-Fi[L-1])/(2*dx), theta*(Fi[L+1]-Fi[L])/dx)
         fR = Fi[L+1] - dx/2 * minmod3(theta*(Fi[L+1]-Fi[L])/dx,   (Fi[L+2]-Fi[L])/(2*dx),   theta*(Fi[L+2]-Fi[L+1])/dx)
-        H_int = interface_H(uL, uR, fL, fR, a_plus)
+        if flux == 'upwind':
+            H_int = fL if pos[i] else fR
+        else:
+            H_int = interface_H(uL, uR, fL, fR, a_plus)
 
         k[L,   i] -= H_int / dx          # flux leaves each left cell
         k[L+1, i] += H_int / dx          # flux enters each right cell
 
         # --- inlet interface L=0 (1st order) --------------------------------
-        H_in = interface_H(Ui[0], Ui[1], Fi[0], Fi[1], a_plus)
+        if H_left is None:
+            H_in = ((Fi[0] if pos[i] else Fi[1]) if flux == 'upwind'
+                    else interface_H(Ui[0], Ui[1], Fi[0], Fi[1], a_plus))
+        else:
+            H_in = H_left[i]
         k[0, i] -= H_in / dx             # zeroed below (ghost cell)
         k[1, i] += H_in / dx
 
         # --- outlet interface L=numXj-2 (1st order) -------------------------
-        H_out = interface_H(Ui[-2], Ui[-1], Fi[-2], Fi[-1], a_plus)
+        if H_right is None:
+            H_out = ((Fi[-2] if pos[i] else Fi[-1]) if flux == 'upwind'
+                     else interface_H(Ui[-2], Ui[-1], Fi[-2], Fi[-1], a_plus))
+        else:
+            H_out = H_right[i]
         k[-2, i] -= H_out / dx
         k[-1, i] += H_out / dx           # zeroed below (ghost cell)
 
