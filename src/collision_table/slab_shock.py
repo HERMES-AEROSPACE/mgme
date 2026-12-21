@@ -166,7 +166,7 @@ def slab_rates_chunk(U, lam, ok, bounds, omega, sigma_hat, tag, mode, rho_floor)
 
 def run(model='s192', cuts=CUTS_7G, outdir='simulation_data_slab/Ma3_7g', t_end=None, max_steps=0,
         n_jobs=64, chunk=4, fast=False, dtype='float64', series=False, quiet_thr=0.0, quiet_buffer=0, quiet_skip_fit=False,
-        ic='cos', ic_width=1.6, tail_cut=0.0, loss_n=8, flux='kt', limiter='minmod', theta=None):
+        ic='cos', ic_width=1.6, tail_cut=0.0, loss_n=8, flux='kt', limiter='minmod', theta=None, mtable=False):
     P = shock_setup(ic, ic_width)
     omega, sigma_hat, dt, dx, xj = P['omega'], P['sigma_hat'], P['dt'], P['dx'], P['xj']
     numXj = xj.size
@@ -182,7 +182,7 @@ def run(model='s192', cuts=CUTS_7G, outdir='simulation_data_slab/Ma3_7g', t_end=
                 Ma1=FREESTREAM_PARAMS['Ma1'], numXj=numXj, n_jobs=1 if fast else n_jobs, fast=fast, dtype=dtype, series=series,
                 quiet_thr=quiet_thr, quiet_buffer=quiet_buffer,
                 quiet_skip_fit=quiet_skip_fit, ic=ic, ic_width=ic_width,
-                tail_cut=tail_cut, loss_n=loss_n, flux=flux, limiter=limiter, theta=theta)
+                tail_cut=tail_cut, loss_n=loss_n, flux=flux, limiter=limiter, theta=theta, mtable=mtable)
     with open(os.path.join(outdir, 'slab_shock_meta.json'), 'w') as f:
         json.dump(meta, f, indent=1)
     print(f'slab shock: model {model}, {Gn} groups, Ma {FREESTREAM_PARAMS["Ma1"]}, omega {omega}, '
@@ -203,7 +203,7 @@ def run(model='s192', cuts=CUTS_7G, outdir='simulation_data_slab/Ma3_7g', t_end=
         from .slab_fast import FastRates
         fast_rates = FastRates(None if mode == 'exact' else G.GainNet(os.path.join(G.RES, f'gain_nn_{model}.npz')),
                                omega, sigma_hat, bounds, rho_floor, PAIR_THR, dtype=np.dtype(dtype).type,
-                               series=series, tail_cut=tail_cut, loss_n=loss_n)
+                               series=series, tail_cut=tail_cut, loss_n=loss_n, mtable=mtable)
         tot = fast_rates.stats
         n_jobs = 1
     quiet = None
@@ -320,6 +320,7 @@ def main(argv=None):
     ap.add_argument('--quiet-thr', type=float, default=0.0, help='--fast: project quiet cells to one group (threshold on the projection distance)')
     ap.add_argument('--tail-cut', type=float, default=0.0, help='--fast: skip gain sub-panels below e^-tail_cut of the pair peak (40 is exact to 1e-13)')
     ap.add_argument('--loss-n', type=int, default=8, help='--fast: Gauss points per D panel in the exact loss')
+    ap.add_argument('--mtable', action='store_true', help='--fast, Delta nets: M-pair losses from the slab_mtable 2-D table')
     ap.add_argument('--ic', default='cos', choices=['cos', 'erf'], help='initial profile: cosine ramp over [-10, 10] or erf')
     ap.add_argument('--ic-width', type=float, default=1.6, help='erf width w in 0.5 (1 + erf(x / w))')
     ap.add_argument('--quiet-skip-fit', action='store_true', help='quiet cells take the one-group multipliers instead of a 7-group fit')
@@ -332,7 +333,7 @@ def main(argv=None):
     ap.add_argument('--dtype', default='float64', help='network precision for --fast (float32 or float64)')
     a = ap.parse_args(argv)
     cuts = [float(c) for c in a.cuts.split(',')] if a.cuts else CUTS_7G
-    run(a.model, cuts, a.outdir, a.t_end, a.max_steps, a.n_jobs, a.chunk, a.fast, a.dtype, a.series, a.quiet_thr, a.quiet_buffer, a.quiet_skip_fit, a.ic, a.ic_width, a.tail_cut, a.loss_n, a.flux, a.limiter, a.theta)
+    run(a.model, cuts, a.outdir, a.t_end, a.max_steps, a.n_jobs, a.chunk, a.fast, a.dtype, a.series, a.quiet_thr, a.quiet_buffer, a.quiet_skip_fit, a.ic, a.ic_width, a.tail_cut, a.loss_n, a.flux, a.limiter, a.theta, a.mtable)
 
 
 if __name__ == '__main__':

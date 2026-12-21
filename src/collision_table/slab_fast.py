@@ -26,6 +26,7 @@ from numba import njit
 
 from . import slab_gain_nn as G
 from .slab_labels import _j_table, _log_diff_ndtr, _loss_core_1d, _params_nb, _rules
+from .slab_mtable import MTable, m_pair_loss
 from .slab_pair_tt import COORDS
 
 LOG_SQRT_2PI = 0.5 * math.log(2 * math.pi)
@@ -73,12 +74,11 @@ def _vx2_mean(a, b, m, T):
 
 
 @njit(cache=True)
-def _fill(k, gx, gy, w, ga, gbb, gm_, gT_, Pp, i, omega, om_lo, om_hi, c_lo, c_hi, glx, glw, tab, margin,
+def _fill(k, gx, gy, w, ga, gbb, gm_, gT_, lb, lc, i, omega, om_lo, om_hi, c_lo, c_hi, margin,
           delta, uc, Tc, cell, gb_, gc_, w_, X0_, s_, Lb_, Lc_, Lt_, kn_, X_, Z_, ood_, base_, e, gm, gT):
-    """Row k of the pair arrays for the pair (gx, gy) of the group set (ga, gbb, gm_, gT_, Pp), weight w.
-    e, gm, gT: scratch."""
+    """Row k of the pair arrays for the pair (gx, gy) of the group set (ga, gbb, gm_, gT_), weight w,
+    exact pair losses (lb, lc). e, gm, gT: scratch."""
     p = 1.0 - omega
-    lb, lc = _loss_core_1d(Pp[gx], Pp[gy], omega, glx, glw, tab)
     cell[k] = i; gb_[k] = gx; gc_[k] = gy; w_[k] = w
     Lb_[k] = lb; Lc_[k] = lc
     # ---- coords_from_groups (b = lower in-box mean)
@@ -153,14 +153,16 @@ def _fill(k, gx, gy, w, ga, gbb, gm_, gT_, Pp, i, omega, om_lo, om_hi, c_lo, c_h
 
 @njit(cache=True)
 def _prepare(U, lam, ok, bounds, rho_floor, pair_thr, omega, om_lo, om_hi, c_lo, c_hi,
-             glx, glw, tab, margin, delta):
+             glx, glw, tab, margin, delta, use_mt, mt_t, mt_c, mt_xlim):
     """Pair arrays of every cell. Plain: the f pairs of the colliders, weight
     n_b n_c (1/2 on the diagonal). delta (slab_delta, option 1): also the pairs
     of the cell Maxwellian M on the same slab edges (outer slabs open to +-40
     sigma), weight -m_b m_c; such a row adds +m_b m_c L_M - m_b m_c gain_M, so
     the sum over rows is L(M) + sum f terms - sum M terms. A pair index is kept
     for BOTH terms when either weight passes pair_thr of its cell total (the
-    slab_delta training rule), so the bracket is exactly zero at f = M."""
+    slab_delta training rule), so the bracket is exactly zero at f = M.
+    use_mt: the M pairs' losses come from the slab_mtable interpolation table
+    instead of the Gauss rule (f = M is then zero to the table's ~1e-6)."""
     nc, Gn = U.shape[0], U.shape[1]
     nf = NF + 2 if delta else NF
     npmax = nc * Gn * (Gn + 1) // 2 * (2 if delta else 1)
@@ -178,6 +180,9 @@ def _prepare(U, lam, ok, bounds, rho_floor, pair_thr, omega, om_lo, om_hi, c_lo,
     aM = np.empty(Gn); bM = np.empty(Gn); mM = np.empty(Gn); TM = np.empty(Gn); nM = np.zeros(Gn)
     PM = np.empty((Gn, 6))
     e = np.empty(4); gm = np.empty(2); gT = np.empty(2)
+    lbM = np.empty(3); lcM = np.empty(3)
+    bx = np.empty(4); by = np.empty(4); res = np.empty(3); box = np.empty(3)
+    p = 1.0 - omega
     k = 0
     n_coll = 0
     n_noM = 0
@@ -236,11 +241,16 @@ def _prepare(U, lam, ok, bounds, rho_floor, pair_thr, omega, om_lo, om_hi, c_lo,
                 if not (wf > pair_thr * wsf or wm > pair_thr * wsm):
                     continue
                 if wf > 0.0:
-                    _fill(k, x, y, wf, am, bm, mm, Tm, P, i, omega, om_lo, om_hi, c_lo, c_hi, glx, glw, tab, margin,
+                    lb, lc = _loss_core_1d(P[x], P[y], omega, glx, glw, tab)
+                    _fill(k, x, y, wf, am, bm, mm, Tm, lb, lc, i, omega, om_lo, om_hi, c_lo, c_hi, margin,
                           delta, uc, Tc, cell, gb_, gc_, w_, X0_, s_, Lb_, Lc_, Lt_, kn_, X_, Z_, ood_, base_, e, gm, gT)
                     k += 1
                 if wm > 0.0:
-                    _fill(k, x, y, -wm, aM, bM, mM, TM, PM, i, omega, om_lo, om_hi, c_lo, c_hi, glx, glw, tab, margin,
+                    if use_mt and m_pair_loss(mt_t, mt_c, mt_xlim, p, PM[x], PM[y], uc, Tc, lbM, lcM, bx, by, res, box):
+                        lb, lc = lbM.copy(), lcM.copy()
+                    else:
+                        lb, lc = _loss_core_1d(PM[x], PM[y], omega, glx, glw, tab)
+                    _fill(k, x, y, -wm, aM, bM, mM, TM, lb, lc, i, omega, om_lo, om_hi, c_lo, c_hi, margin,
                           delta, uc, Tc, cell, gb_, gc_, w_, X0_, s_, Lb_, Lc_, Lt_, kn_, X_, Z_, ood_, base_, e, gm, gT)
                     isM_[k] = True
                     k += 1
@@ -418,7 +428,7 @@ class FastRates:
     plus the cell Maxwellian's pairs at negative weight (see _prepare)."""
 
     def __init__(self, net, omega, sigma_hat, bounds, rho_floor, pair_thr=1e-14, dtype=np.float64,
-                 series=False, guard=0.5, tail_cut=0.0, loss_n=8, ood_share=1e-8):
+                 series=False, guard=0.5, tail_cut=0.0, loss_n=8, ood_share=1e-8, mtable=False):
         self.series, self.guard, self.tail_cut = bool(series), float(guard), float(tail_cut)
         self.net, self.omega, self.sigma_hat = net, float(omega), float(sigma_hat)
         self.bounds = np.ascontiguousarray(bounds, float)
@@ -431,6 +441,12 @@ class FastRates:
         # a slab_delta net takes the 15 s192 inputs + the 2 M-context inputs
         self.delta = net is not None and net.Ws[0].shape[1] == NF + 2
         self.ood_share = float(ood_share)
+        # Delta only: the M pairs' losses from the 2-D Maxwellian table (slab_mtable)
+        self.use_mt = bool(mtable) and self.delta
+        mt = MTable(self.omega) if self.use_mt else None
+        self.mt_t = mt.t if mt else np.zeros(8)
+        self.mt_c = mt.c if mt else np.zeros((6, 4, 4))
+        self.mt_xlim = mt.xlim if mt else 0.0
         if net is not None and dtype != np.float64:
             _cast(net, dtype)
         box = getattr(net, 'box', None) if net is not None else None
@@ -442,7 +458,7 @@ class FastRates:
         (cell, gb, gc, w, X0, s, Lb, Lc, Lt, kn, X, Z, ood, base, isM, n_coll, n_noM) = _prepare(
             U, lam, ok, self.bounds, self.rho_floor, self.pair_thr, self.omega,
             G.OMEGA_RANGE[0], G.OMEGA_RANGE[1], self.c_lo, self.c_hi, self.glx, self.glw, self.tab, 0.02,
-            self.delta)
+            self.delta, self.use_mt, self.mt_t, self.mt_c, self.mt_xlim)
         t1 = time.perf_counter()
         ood_x = ood[:0]
         if self.net is None:
