@@ -166,14 +166,14 @@ def slab_rates_chunk(U, lam, ok, bounds, omega, sigma_hat, tag, mode, rho_floor)
 
 def run(model='s192', cuts=CUTS_7G, outdir='simulation_data_slab/Ma3_7g', t_end=None, max_steps=0,
         n_jobs=64, chunk=4, fast=False, dtype='float64', series=False, quiet_thr=0.0, quiet_buffer=0, quiet_skip_fit=False,
-        ic='cos', ic_width=1.6, tail_cut=0.0, loss_n=8):
+        ic='cos', ic_width=1.6, tail_cut=0.0, loss_n=8, flux='kt', limiter='minmod', theta=None):
     P = shock_setup(ic, ic_width)
     omega, sigma_hat, dt, dx, xj = P['omega'], P['sigma_hat'], P['dt'], P['dx'], P['xj']
     numXj = xj.size
     bounds = bounds_from_cuts(cuts)
     Gn = len(bounds)
     rho_floor, n_sigma, n_fine = THRESHOLDS['cell_rho_floor'], SIMULATION_PARAMS['n_sigma'], SIMULATION_PARAMS['n_fine']
-    theta = SIMULATION_PARAMS['theta']
+    theta = float(SIMULATION_PARAMS['theta'] if theta is None else theta)
     mode = 'exact' if model == 'exact' else model
     t_end = float(t_end if t_end is not None else SIMULATION_PARAMS['t_end'])
     n_iters = int(np.ceil(int(t_end / dt) / 100) * 100) + 1
@@ -182,11 +182,11 @@ def run(model='s192', cuts=CUTS_7G, outdir='simulation_data_slab/Ma3_7g', t_end=
                 Ma1=FREESTREAM_PARAMS['Ma1'], numXj=numXj, n_jobs=1 if fast else n_jobs, fast=fast, dtype=dtype, series=series,
                 quiet_thr=quiet_thr, quiet_buffer=quiet_buffer,
                 quiet_skip_fit=quiet_skip_fit, ic=ic, ic_width=ic_width,
-                tail_cut=tail_cut, loss_n=loss_n)
+                tail_cut=tail_cut, loss_n=loss_n, flux=flux, limiter=limiter, theta=theta)
     with open(os.path.join(outdir, 'slab_shock_meta.json'), 'w') as f:
         json.dump(meta, f, indent=1)
     print(f'slab shock: model {model}, {Gn} groups, Ma {FREESTREAM_PARAMS["Ma1"]}, omega {omega}, '
-          f'dt {dt}, dx {dx:.4f}, {n_iters - 1} steps max -> {outdir}', flush=True)
+          f'dt {dt}, dx {dx:.4f}, flux {flux}, limiter {limiter} theta {theta}, {n_iters - 1} steps max -> {outdir}', flush=True)
 
     U0 = ic_analytic(P['n_val'], P['u_val'], P['T_val'], numXj, bounds)
     U = U0.copy()
@@ -233,7 +233,8 @@ def run(model='s192', cuts=CUTS_7G, outdir='simulation_data_slab/Ma3_7g', t_end=
             else:
                 lam_fit, fit_ok = fit_cells_analytic(U, lam_cache, bounds, rho_floor, n_sigma)
             t_fit += time.perf_counter() - _f0
-            F1 = np.array([calc_flux_analytical(lam_fit[i], bounds, Gn, U[i]) for i in range(numXj)])
+            F1 = np.array([calc_flux_analytical(lam_fit[i], bounds, Gn, U[i], False, flux == 'upwind')
+                           for i in range(numXj)])
             _c0 = time.perf_counter()
             if fast_rates is not None:
                 k1_c = fast_rates(U, lam_fit, fit_ok & act[:, None])
@@ -247,7 +248,7 @@ def run(model='s192', cuts=CUTS_7G, outdir='simulation_data_slab/Ma3_7g', t_end=
                         tot[key] += r[1][key]
             t_coll += time.perf_counter() - _c0
             lam_cache = lam_fit
-            k1_f = KT_central2(U, F1, numXj, Gn, dt, dx, bounds, theta)
+            k1_f = KT_central2(U, F1, numXj, Gn, dt, dx, bounds, theta, flux=flux, limiter=limiter)
             U += (k1_f + k1_c) * dt
             if not np.isfinite(U).all():
                 print(f'*** non-finite state at step {t}', flush=True)
@@ -324,10 +325,14 @@ def main(argv=None):
     ap.add_argument('--quiet-skip-fit', action='store_true', help='quiet cells take the one-group multipliers instead of a 7-group fit')
     ap.add_argument('--quiet-buffer', type=int, default=0, help='cells added on each side of the active set')
     ap.add_argument('--series', action='store_true', help='--fast: power-series conservation tilt')
+    ap.add_argument('--flux', default='kt', choices=['kt', 'upwind'],
+                    help="transport: 'kt' or 'upwind' (upwind also turns on the fallback flux for unfitted groups)")
+    ap.add_argument('--limiter', default='minmod', choices=['minmod', 'vanleer'], help='slope limiter for the flux reconstruction')
+    ap.add_argument('--theta', type=float, default=None, help="minmod theta (default SIMULATION_PARAMS['theta'])")
     ap.add_argument('--dtype', default='float64', help='network precision for --fast (float32 or float64)')
     a = ap.parse_args(argv)
     cuts = [float(c) for c in a.cuts.split(',')] if a.cuts else CUTS_7G
-    run(a.model, cuts, a.outdir, a.t_end, a.max_steps, a.n_jobs, a.chunk, a.fast, a.dtype, a.series, a.quiet_thr, a.quiet_buffer, a.quiet_skip_fit, a.ic, a.ic_width, a.tail_cut, a.loss_n)
+    run(a.model, cuts, a.outdir, a.t_end, a.max_steps, a.n_jobs, a.chunk, a.fast, a.dtype, a.series, a.quiet_thr, a.quiet_buffer, a.quiet_skip_fit, a.ic, a.ic_width, a.tail_cut, a.loss_n, a.flux, a.limiter, a.theta)
 
 
 if __name__ == '__main__':

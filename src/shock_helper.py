@@ -199,6 +199,27 @@ def minmod3(a, b, c):
 
     return result
 
+def limited_slope(qm, q0, qp, dx, theta, limiter='minmod'):
+    """Limited cell slope from one-sided differences (q0-qm)/dx and (qp-q0)/dx.
+
+    'minmod': generalized theta-minmod, minmod(theta*d-, (d- + d+)/2, theta*d+)
+              (theta=1 plain minmod, theta=2 the MC limiter).
+    'vanleer': harmonic mean 2 d- d+ / (d- + d+) when d- d+ > 0, else 0
+              (theta ignored). Smooth in the slope ratio, between minmod
+              and MC in dissipation. Like every TVD limiter it still zeroes
+              the slope at a local extremum.
+    """
+    dm = (q0 - qm) / dx
+    dp = (qp - q0) / dx
+    if limiter == 'minmod':
+        return minmod3(theta * dm, 0.5 * (dm + dp), theta * dp)
+    if limiter == 'vanleer':
+        prod = dm * dp
+        den = dm + dp
+        return np.where(prod > 0, 2.0 * prod / np.where(prod > 0, den, 1.0), 0.0)
+    raise ValueError(f"limiter must be 'minmod' or 'vanleer', not {limiter!r}")
+
+
 def interface_H(uL, uR, fL, fR, a_plus):
     """KT/Rusanov flux at ONE interface from its reconstructed face states.
 
@@ -217,7 +238,7 @@ def interface_H(uL, uR, fL, fR, a_plus):
 
 
 def KT_central2(U_list, F_list, numXj, n_groups, dt, dx, group_bounds, theta,
-                H_left=None, H_right=None, flux='kt'):
+                H_left=None, H_right=None, flux='kt', limiter='minmod'):
     """Second-order Kurganov-Tadmor central scheme; returns dU/dt.
 
     Interface loop: each interface flux is computed ONCE (interface_H) and
@@ -229,6 +250,7 @@ def KT_central2(U_list, F_list, numXj, n_groups, dt, dx, group_bounds, theta,
       - ghost/BC cells 0 and numXj-1 keep k=0 (the BC overwrites them).
     group_bounds: (n_groups, 6) [xlo, xhi, ylo, yhi, zlo, zhi] per group.
     theta: minmod limiter parameter (SIMULATION_PARAMS['theta']).
+    limiter: 'minmod' (default, uses theta) or 'vanleer'; see limited_slope.
 
     Dissipation speed a_plus is ONE domain-global value, max |vx| over all
     group boxes, for every group: the per-group dissipation terms then sum to
@@ -279,14 +301,14 @@ def KT_central2(U_list, F_list, numXj, n_groups, dt, dx, group_bounds, theta,
         if flux == 'upwind':
             # Only the upwind-side flux reconstruction is needed (no U at all).
             if pos[i]:
-                H_int = Fi[L]   + dx/2 * minmod3(theta*(Fi[L]-Fi[L-1])/dx,   (Fi[L+1]-Fi[L-1])/(2*dx), theta*(Fi[L+1]-Fi[L])/dx)
+                H_int = Fi[L]   + dx/2 * limited_slope(Fi[L-1], Fi[L],   Fi[L+1], dx, theta, limiter)
             else:
-                H_int = Fi[L+1] - dx/2 * minmod3(theta*(Fi[L+1]-Fi[L])/dx,   (Fi[L+2]-Fi[L])/(2*dx),   theta*(Fi[L+2]-Fi[L+1])/dx)
+                H_int = Fi[L+1] - dx/2 * limited_slope(Fi[L],   Fi[L+1], Fi[L+2], dx, theta, limiter)
         else:
-            uL = Ui[L]   + dx/2 * minmod3(theta*(Ui[L]-Ui[L-1])/dx,   (Ui[L+1]-Ui[L-1])/(2*dx), theta*(Ui[L+1]-Ui[L])/dx)
-            uR = Ui[L+1] - dx/2 * minmod3(theta*(Ui[L+1]-Ui[L])/dx,   (Ui[L+2]-Ui[L])/(2*dx),   theta*(Ui[L+2]-Ui[L+1])/dx)
-            fL = Fi[L]   + dx/2 * minmod3(theta*(Fi[L]-Fi[L-1])/dx,   (Fi[L+1]-Fi[L-1])/(2*dx), theta*(Fi[L+1]-Fi[L])/dx)
-            fR = Fi[L+1] - dx/2 * minmod3(theta*(Fi[L+1]-Fi[L])/dx,   (Fi[L+2]-Fi[L])/(2*dx),   theta*(Fi[L+2]-Fi[L+1])/dx)
+            uL = Ui[L]   + dx/2 * limited_slope(Ui[L-1], Ui[L],   Ui[L+1], dx, theta, limiter)
+            uR = Ui[L+1] - dx/2 * limited_slope(Ui[L],   Ui[L+1], Ui[L+2], dx, theta, limiter)
+            fL = Fi[L]   + dx/2 * limited_slope(Fi[L-1], Fi[L],   Fi[L+1], dx, theta, limiter)
+            fR = Fi[L+1] - dx/2 * limited_slope(Fi[L],   Fi[L+1], Fi[L+2], dx, theta, limiter)
             H_int = interface_H(uL, uR, fL, fR, a_plus)
 
         k[L,   i] -= H_int / dx          # flux leaves each left cell
