@@ -132,8 +132,21 @@ def run(cfg=None, outdir='simulation_data_couette', verbose=True, max_steps=0):
     n0, T0 = float(gas['n0']), float(gas['T0'])
     sigma_hat = 0.5 ** (0.5 - omega) / special.gamma(2.5 - omega)
     collisions = sp['collisions']
-    if collisions not in ('mc', 'off'):
-        raise ValueError(f"collisions must be 'mc' or 'off', not {collisions!r}")
+    if collisions not in ('mc', 'off', 'slab'):
+        raise ValueError(f"collisions must be 'mc', 'off' or 'slab', not {collisions!r}")
+    fast_rates = None
+    if collisions == 'slab':
+        # Slab gain network (collision_table.slab_fast): exact loss + learned
+        # gain, conservative per pair. Its groups have NO transverse drift
+        # (vy, vz ~ N(0, T)), so py rates are zero: Fourier only for now.
+        if any(abs(w.get('u_w', 0.0) or 0.0) > 0 for w in walls.values()):
+            raise ValueError("collisions='slab' has no transverse drift (py rates are zero): "
+                             'moving walls (Couette) need the extended model; use u_w = 0 (Fourier)')
+        from ..collision_table import slab_gain_nn as SG
+        from ..collision_table.slab_fast import FastRates
+        model = sp.get('slab_model', 's192w')
+        fast_rates = FastRates(SG.GainNet(os.path.join(SG.RES, f'gain_nn_{model}.npz')), omega, sigma_hat,
+                               bounds, sp['rho_floor'], 1e-14, dtype=np.float32)
 
     # Time step. VHS collision rate in these units (sigma = sigma_ref at T = 1):
     # nu = 2 n sqrt(2/pi) T^(1-omega). Bound n and T over the run by the
@@ -157,18 +170,30 @@ def run(cfg=None, outdir='simulation_data_couette', verbose=True, max_steps=0):
     say(f"walls: left {walls['left']}, right {walls['right']}")
     say(f'dt {dt:.4g} (dx/v_max {dt_conv:.4g}, 1/nu_max {1/nu_max:.4g}), {n_steps} steps to t {n_steps*dt:.4g}')
 
-    # Initial condition: Maxwellian at (n0, T0), uy = 0 or linear between the walls.
+    # Initial condition: Maxwellian at (n0, T0), uy = 0 or linear between the
+    # walls. 'linear' also sets the continuum Fourier profile when the wall
+    # temperatures differ: kappa ~ T^omega makes T^(1+omega) linear in x, and
+    # n ~ 1/T (uniform pressure) rescaled to mean n0. Equal wall temperatures
+    # leave T = T0, n = n0, so a Couette 'linear' run is unchanged.
     U = np.zeros((numXj, G, 5))
+    nI, TI = np.full(numXj, n0), np.full(numXj, T0)
     if sp['ic'] == 'rest':
         uy = np.zeros(numXj)
     elif sp['ic'] == 'linear':
+        s = np.clip(x / gap, 0.0, 1.0)
         a, b = walls['left'].get('u_w', 0.0), walls['right'].get('u_w', 0.0)
-        uy = a + (b - a) * np.clip(x / gap, 0.0, 1.0)
+        uy = a + (b - a) * s
+        TL, TR = walls['left'].get('T_w'), walls['right'].get('T_w')
+        if TL and TR and TL != TR:
+            k = 1.0 + omega
+            TI = (TL ** k + (TR ** k - TL ** k) * s) ** (1.0 / k)
+            nI = 1.0 / TI
+            nI *= n0 / nI[1:-1].mean()
     else:
         raise ValueError(f"ic must be 'rest' or 'linear', not {sp['ic']!r}")
     for i in range(1, numXj - 1):
         for g in range(G):
-            U[i, g] = maxwellian_box(n0, (0.0, uy[i], 0.0), T0, bounds[g])[0]
+            U[i, g] = maxwellian_box(nI[i], (0.0, uy[i], 0.0), TI[i], bounds[g])[0]
 
     def totals(U):
         return U[1:-1].sum(axis=(0, 1)) * dx      # [mass, px, py, pz, e] per wall area
@@ -223,6 +248,8 @@ def run(cfg=None, outdir='simulation_data_couette', verbose=True, max_steps=0):
             for i, c in res:
                 k_c[i] = c
             k_c[:, :, 3] = 0.0           # no z-shear: pz rates are pure noise
+        elif collisions == 'slab':
+            k_c[1:-1] = fast_rates(U[1:-1], lam_fit[1:-1], ok[1:-1])
 
         # 4. Group fluxes (py on), ghosts included for the slopes.
         F = np.empty_like(U)
@@ -259,6 +286,11 @@ def run(cfg=None, outdir='simulation_data_couette', verbose=True, max_steps=0):
     n = c[:, 0]
     uy = c[:, 2] / n
     T = 2.0 / 3.0 * (c[:, 4] / n - (c[:, 1] ** 2 + c[:, 2] ** 2) / n ** 2)
+    if fast_rates is not None:
+        st = fast_rates.stats
+        say(f"slab collisions: {st['pairs']} pairs, OOD {st['ood'] / max(st['pairs'], 1):.3%}, "
+            f"guard redone {st['bad']}; ms/step " + ', '.join(f'{k} {v / n_steps * 1e3:.1f}'
+                                                             for k, v in fast_rates.timers.items()))
     out = dict(x=x[1:-1], n=n, uy=uy, T=T, U=U, bounds=bounds, dt=dt, dx=dx,
                hist={k: np.array(v) for k, v in hist.items()},
                H_L=H_L, H_R=H_R, mass_drift=float(totals(U)[0] / tot0[0] - 1.0),
@@ -279,7 +311,8 @@ def main(argv=None):
     ap.add_argument('--outdir', default=os.environ.get('MGME_OUTDIR', 'simulation_data_couette'))
     ap.add_argument('--t-end', type=float, default=None)
     ap.add_argument('--max-steps', type=int, default=0)
-    ap.add_argument('--collisions', choices=['mc', 'off'], default=None)
+    ap.add_argument('--collisions', choices=['mc', 'off', 'slab'], default=None)
+    ap.add_argument('--slab-model', default=None, help="gain network tag for --collisions slab (default s192w)")
     ap.add_argument('--gap', type=float, default=None, help='gap in lambda_ref (Kn_ref = 1/gap)')
     ap.add_argument('--num-cells', type=int, default=None)
     ap.add_argument('--cuts', default=None, help='comma-separated interior vx cuts, e.g. -1,0,1')
@@ -295,7 +328,7 @@ def main(argv=None):
     cfg = default_config()
     sp, phys = cfg['SIMULATION_PARAMS'], cfg['PHYS_SPACE']
     for key, val in [('t_end', a.t_end), ('collisions', a.collisions), ('n_coll', a.n_coll), ('ic', a.ic),
-                     ('flux', a.flux)]:
+                     ('flux', a.flux), ('slab_model', a.slab_model)]:
         if val is not None:
             sp[key] = val
     if a.gap is not None:
