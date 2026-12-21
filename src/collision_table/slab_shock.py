@@ -166,7 +166,8 @@ def slab_rates_chunk(U, lam, ok, bounds, omega, sigma_hat, tag, mode, rho_floor)
 
 def run(model='s192', cuts=CUTS_7G, outdir='simulation_data_slab/Ma3_7g', t_end=None, max_steps=0,
         n_jobs=64, chunk=4, fast=False, dtype='float64', series=False, quiet_thr=0.0, quiet_buffer=0, quiet_skip_fit=False,
-        ic='cos', ic_width=1.6, tail_cut=0.0, loss_n=8, flux='kt', limiter='minmod', theta=None, mtable=False):
+        ic='cos', ic_width=1.6, tail_cut=0.0, loss_n=8, flux='kt', limiter='minmod', theta=None, mtable=False,
+        condense_thr=0.0, condense_lw=1.2):
     P = shock_setup(ic, ic_width)
     omega, sigma_hat, dt, dx, xj = P['omega'], P['sigma_hat'], P['dt'], P['dx'], P['xj']
     numXj = xj.size
@@ -182,7 +183,8 @@ def run(model='s192', cuts=CUTS_7G, outdir='simulation_data_slab/Ma3_7g', t_end=
                 Ma1=FREESTREAM_PARAMS['Ma1'], numXj=numXj, n_jobs=1 if fast else n_jobs, fast=fast, dtype=dtype, series=series,
                 quiet_thr=quiet_thr, quiet_buffer=quiet_buffer,
                 quiet_skip_fit=quiet_skip_fit, ic=ic, ic_width=ic_width,
-                tail_cut=tail_cut, loss_n=loss_n, flux=flux, limiter=limiter, theta=theta, mtable=mtable)
+                tail_cut=tail_cut, loss_n=loss_n, flux=flux, limiter=limiter, theta=theta, mtable=mtable,
+                condense_thr=condense_thr, condense_lw=condense_lw)
     with open(os.path.join(outdir, 'slab_shock_meta.json'), 'w') as f:
         json.dump(meta, f, indent=1)
     print(f'slab shock: model {model}, {Gn} groups, Ma {FREESTREAM_PARAMS["Ma1"]}, omega {omega}, '
@@ -212,6 +214,13 @@ def run(model='s192', cuts=CUTS_7G, outdir='simulation_data_slab/Ma3_7g', t_end=
             raise ValueError('--quiet-thr needs --fast')
         from .slab_quiet import QuietCells
         quiet = QuietCells(bounds, quiet_thr, dt, omega, rho_floor, n_sigma, quiet_buffer)
+    cond = None
+    if condense_thr > 0:
+        if not fast:
+            raise ValueError('--condense-thr needs --fast')
+        from .slab_condense import Condenser
+        cond = Condenser(bounds, condense_thr, rho_floor, n_sigma, condense_lw)
+    t_cond = 0.0
     act = np.ones(numXj, bool)
     t_wall = time.perf_counter()
     t_coll = 0.0
@@ -237,7 +246,14 @@ def run(model='s192', cuts=CUTS_7G, outdir='simulation_data_slab/Ma3_7g', t_end=
                            for i in range(numXj)])
             _c0 = time.perf_counter()
             if fast_rates is not None:
-                k1_c = fast_rates(U, lam_fit, fit_ok & act[:, None])
+                cmask = fit_ok & act[:, None]
+                if cond is not None:
+                    _d0 = time.perf_counter()
+                    cargs = cond(U, lam_fit, cmask, act)
+                    t_cond += time.perf_counter() - _d0
+                    k1_c = fast_rates(U, lam_fit, cmask, cargs)
+                else:
+                    k1_c = fast_rates(U, lam_fit, cmask)
             else:
                 res = par(delayed(slab_rates_chunk)(U[s:s + chunk], lam_fit[s:s + chunk], fit_ok[s:s + chunk], bounds,
                                                     omega, sigma_hat, model, mode, rho_floor)
@@ -260,11 +276,15 @@ def run(model='s192', cuts=CUTS_7G, outdir='simulation_data_slab/Ma3_7g', t_end=
                     np.save(os.path.join(outdir, f'{name}{t}.npy'), arr)
                 if quiet is not None:
                     np.save(os.path.join(outdir, f'active{t}.npy'), act)
+                if cond is not None:
+                    np.save(os.path.join(outdir, f'sup{t}.npy'), cond.sup[cond.choice])
                 el = time.perf_counter() - t_wall
                 print(f'{t * dt:.3f} {t} E={float(U[..., 4].sum()):.4f} | {el / t * 1e3:.0f} ms/step '
                       f'(collisions {t_coll / t * 1e3:.0f}) | colliders {tot["colliders"] / max(tot["groups"], 1):.1%} '
                       f'pairs/step {tot["pairs"] / t:.0f} OOD {tot["ood"] / max(tot["pairs"], 1):.2%}'
-                      + (f' | active {int(act.sum())} (mean {quiet.active_steps / quiet.steps:.1f})' if quiet is not None else ''),
+                      + (f' | active {int(act.sum())} (mean {quiet.active_steps / quiet.steps:.1f})' if quiet is not None else '')
+                      + (f' | condensed pairs {cond.stats["cost"] / max(cond.stats["full"], 1):.2f}x '
+                         f'(select {t_cond / t * 1e3:.1f} ms)' if cond is not None else ''),
                       flush=True)
                 if CONVERGENCE.get('enable', False):
                     cc = U.sum(axis=1)
@@ -318,6 +338,10 @@ def main(argv=None):
     ap.add_argument('--chunk', type=int, default=4)
     ap.add_argument('--fast', action='store_true', help='batched numba collision step, single process')
     ap.add_argument('--quiet-thr', type=float, default=0.0, help='--fast: project quiet cells to one group (threshold on the projection distance)')
+    ap.add_argument('--condense-thr', type=float, default=0.0,
+                    help='--fast: collision gain on a per-cell condensed partition (slab_condense; distance threshold)')
+    ap.add_argument('--condense-lw', type=float, default=1.2,
+                    help='largest super-group gain window, log of its width in its own sigma (network coverage)')
     ap.add_argument('--tail-cut', type=float, default=0.0, help='--fast: skip gain sub-panels below e^-tail_cut of the pair peak (40 is exact to 1e-13)')
     ap.add_argument('--loss-n', type=int, default=8, help='--fast: Gauss points per D panel in the exact loss')
     ap.add_argument('--mtable', action='store_true', help='--fast, Delta nets: M-pair losses from the slab_mtable 2-D table')
@@ -333,7 +357,8 @@ def main(argv=None):
     ap.add_argument('--dtype', default='float64', help='network precision for --fast (float32 or float64)')
     a = ap.parse_args(argv)
     cuts = [float(c) for c in a.cuts.split(',')] if a.cuts else CUTS_7G
-    run(a.model, cuts, a.outdir, a.t_end, a.max_steps, a.n_jobs, a.chunk, a.fast, a.dtype, a.series, a.quiet_thr, a.quiet_buffer, a.quiet_skip_fit, a.ic, a.ic_width, a.tail_cut, a.loss_n, a.flux, a.limiter, a.theta, a.mtable)
+    run(a.model, cuts, a.outdir, a.t_end, a.max_steps, a.n_jobs, a.chunk, a.fast, a.dtype, a.series, a.quiet_thr, a.quiet_buffer, a.quiet_skip_fit, a.ic, a.ic_width, a.tail_cut, a.loss_n, a.flux, a.limiter, a.theta, a.mtable,
+        a.condense_thr, a.condense_lw)
 
 
 if __name__ == '__main__':

@@ -259,14 +259,205 @@ def _prepare(U, lam, ok, bounds, rho_floor, pair_thr, omega, om_lo, om_hi, c_lo,
 
 
 @njit(cache=True)
+def _prepare_cond(U, lam, ok, bounds, sup, lamS, okS, rho_floor, pair_thr, omega, om_lo, om_hi, c_lo, c_hi,
+                  glx, glw, tab, margin, delta, use_mt, mt_t, mt_c, mt_xlim):
+    """Pair arrays on a per-cell CONDENSED partition.
+
+    sup[i, g] is the super-group (contiguous run of fine slabs, labels 0..k-1
+    in order) of fine group g in cell i; lamS[i, s], okS[i, s] its maxent fit.
+    Losses stay exact at the FINE level: every fine collider pair (x, y) is
+    computed and charged to the super pair (sup x, sup y), so a fine group's
+    deviation from its super-group's shape is still damped by its own loss.
+    The network gain runs once per super pair (super-group shapes, weight
+    n_s n_t) and is tilted to that pair's summed fine losses, so conservation
+    stays exact per cell; _gains bins it into the fine receivers as usual.
+    LF[k, g]: per-unit-weight loss of fine group g charged to row k.
+
+    delta (slab_delta nets): the cell Maxwellian M gets the same treatment --
+    fine M pairs on the fine slab edges (outer slabs open to +-40 sigma, losses
+    from the mtable when use_mt) charged to super pairs, and one M gain row per
+    super pair on the super slab edges (outer open), weight -m_s m_t. Fine
+    pairs are kept by _prepare's rule (either weight passes pair_thr) and a
+    super row exists iff it holds fine loss, so at f = M the f and M rows match
+    one for one and the bracket is zero whatever the super-group widths.
+
+    nbad counts super f pairs that held fine loss but whose super-groups do not
+    collide (their loss is dropped, which breaks conservation: the caller must
+    avoid them)."""
+    nc, Gn = U.shape[0], U.shape[1]
+    nf = NF + 2 if delta else NF
+    npmax = nc * Gn * (Gn + 1) // 2 * (2 if delta else 1)
+    cell = np.empty(npmax, np.int64); gb_ = np.empty(npmax, np.int64); gc_ = np.empty(npmax, np.int64)
+    w_ = np.empty(npmax); X0_ = np.empty(npmax); s_ = np.empty(npmax)
+    Lb_ = np.empty((npmax, 3)); Lc_ = np.empty((npmax, 3))
+    Lt_ = np.empty((npmax, 3)); kn_ = np.empty((npmax, 6))
+    X_ = np.empty((npmax, nf)); Z_ = np.empty((npmax, 6))
+    ood_ = np.zeros(npmax, np.bool_); base_ = np.empty(npmax)
+    isM_ = np.zeros(npmax, np.bool_)
+    LF = np.zeros((npmax, Gn, 3))
+    # fine f and M groups
+    am = np.empty(Gn); bm = np.empty(Gn); mm = np.empty(Gn); Tm = np.empty(Gn); nn = np.zeros(Gn)
+    P = np.empty((Gn, 6)); PM = np.empty((Gn, 6)); nM = np.zeros(Gn)
+    # super f and M groups
+    aS = np.empty(Gn); bS = np.empty(Gn); mS = np.empty(Gn); TS = np.empty(Gn); nS = np.zeros(Gn)
+    aSM = np.empty(Gn); bSM = np.empty(Gn); mSM = np.empty(Gn); TSM = np.empty(Gn); nSM = np.zeros(Gn)
+    collS = np.zeros(Gn, np.bool_)
+    Lacc = np.zeros((Gn, Gn, Gn, 3)); has = np.zeros((Gn, Gn), np.bool_)
+    LaccM = np.zeros((Gn, Gn, Gn, 3)); hasM = np.zeros((Gn, Gn), np.bool_)
+    e = np.empty(4); gm = np.empty(2); gT = np.empty(2)
+    zero3 = np.zeros(3); ltot = np.empty(3)
+    lbM = np.empty(3); lcM = np.empty(3)
+    bx = np.empty(4); by = np.empty(4); res = np.empty(3); box = np.empty(3)
+    p = 1.0 - omega
+    k = 0
+    n_coll = 0
+    n_noM = 0
+    nbad = 0
+    for i in range(nc):
+        nk = 0
+        N = 0.0; Px = 0.0; E = 0.0
+        for g in range(Gn):
+            nn[g] = 0.0
+            if ok[i, g] and lam[i, g, 4] < -1e-12 and U[i, g, 0] > rho_floor:
+                am[g] = bounds[g, 0]; bm[g] = bounds[g, 1]
+                Tm[g] = -1.0 / (2.0 * lam[i, g, 4])
+                mm[g] = -lam[i, g, 1] / (2.0 * lam[i, g, 4])
+                P[g] = _params_nb(am[g], bm[g], mm[g], Tm[g])
+                nn[g] = U[i, g, 0]
+                nk += 1
+                if delta:
+                    N += nn[g]
+                    Px += nn[g] * _vx_mean(am[g], bm[g], mm[g], Tm[g])
+                    E += nn[g] * (_vx2_mean(am[g], bm[g], mm[g], Tm[g]) + 2.0 * Tm[g])
+        n_coll += nk
+        if nk == 0:
+            continue
+        ns = sup[i, Gn - 1] + 1
+        for s in range(ns):
+            nS[s] = 0.0; nSM[s] = 0.0
+        for g in range(Gn):
+            s = sup[i, g]
+            if g == 0 or sup[i, g - 1] != s:
+                aS[s] = bounds[g, 0]
+            bS[s] = bounds[g, 1]
+            nS[s] += nn[g]
+        for s in range(ns):
+            collS[s] = okS[i, s] and lamS[i, s, 4] < -1e-12 and nS[s] > rho_floor
+            if collS[s]:
+                TS[s] = -1.0 / (2.0 * lamS[i, s, 4])
+                mS[s] = -lamS[i, s, 1] / (2.0 * lamS[i, s, 4])
+            for t in range(ns):
+                has[s, t] = False; hasM[s, t] = False
+                for g in range(Gn):
+                    for q in range(3):
+                        Lacc[s, t, g, q] = 0.0; LaccM[s, t, g, q] = 0.0
+        # ---- the cell Maxwellian on the fine and the super slab edges
+        haveM = False
+        uc = 0.0; Tc = 1.0
+        wsm = 0.0
+        if delta:
+            uc = Px / N
+            Tc = (E / N - uc * uc) / 3.0
+            haveM = Tc > 0.0 and math.isfinite(Tc)
+            if not haveM:
+                n_noM += 1
+        if haveM:
+            sc_ = math.sqrt(Tc)
+            for g in range(Gn):
+                a = uc - 40.0 * sc_ if g == 0 else bounds[g, 0]
+                b = uc + 40.0 * sc_ if g == Gn - 1 else bounds[g, 1]
+                nM[g] = 0.0
+                if not (b > a):
+                    continue
+                nM[g] = N * math.exp(_log_diff_ndtr((a - uc) / sc_, (b - uc) / sc_))
+                PM[g] = _params_nb(a, b, uc, Tc)
+                nSM[sup[i, g]] += nM[g]
+            for s in range(ns):
+                aSM[s] = uc - 40.0 * sc_ if s == 0 else aS[s]
+                bSM[s] = uc + 40.0 * sc_ if s == ns - 1 else bS[s]
+                mSM[s] = uc; TSM[s] = Tc
+            for x in range(Gn):
+                for y in range(x, Gn):
+                    wsm += nM[x] * nM[y] * (0.5 if x == y else 1.0)
+        wsf = 0.0
+        for x in range(Gn):
+            for y in range(x, Gn):
+                wsf += nn[x] * nn[y] * (0.5 if x == y else 1.0)
+        # ---- exact fine losses, charged to super pairs
+        for x in range(Gn):
+            for y in range(x, Gn):
+                h = 0.5 if x == y else 1.0
+                wf = nn[x] * nn[y] * h
+                wm = nM[x] * nM[y] * h if haveM else 0.0
+                if not (wf > pair_thr * wsf or wm > pair_thr * wsm):
+                    continue
+                s, t = sup[i, x], sup[i, y]
+                if wf > 0.0:
+                    lb, lc = _loss_core_1d(P[x], P[y], omega, glx, glw, tab)
+                    for q in range(3):
+                        Lacc[s, t, x, q] += wf * lb[q]
+                        Lacc[s, t, y, q] += wf * lc[q]
+                    has[s, t] = True
+                if wm > 0.0:
+                    if use_mt and m_pair_loss(mt_t, mt_c, mt_xlim, p, PM[x], PM[y], uc, Tc, lbM, lcM, bx, by, res, box):
+                        lb, lc = lbM.copy(), lcM.copy()
+                    else:
+                        lb, lc = _loss_core_1d(PM[x], PM[y], omega, glx, glw, tab)
+                    for q in range(3):
+                        LaccM[s, t, x, q] += wm * lb[q]
+                        LaccM[s, t, y, q] += wm * lc[q]
+                    hasM[s, t] = True
+        # ---- one gain row per super pair and term
+        for s in range(ns):
+            for t in range(s, ns):
+                h = 0.5 if s == t else 1.0
+                if has[s, t]:
+                    if collS[s] and collS[t]:
+                        wS = nS[s] * nS[t] * h
+                        for q in range(3):
+                            ltot[q] = 0.0
+                            for g in range(Gn):
+                                ltot[q] += Lacc[s, t, g, q]
+                            ltot[q] /= wS
+                        _fill(k, s, t, wS, aS, bS, mS, TS, ltot.copy(), zero3, i, omega, om_lo, om_hi, c_lo, c_hi,
+                              margin, delta, uc, Tc, cell, gb_, gc_, w_, X0_, s_, Lb_, Lc_, Lt_, kn_, X_, Z_, ood_,
+                              base_, e, gm, gT)
+                        for g in range(Gn):
+                            for q in range(3):
+                                LF[k, g, q] = Lacc[s, t, g, q] / wS
+                        k += 1
+                    else:
+                        nbad += 1
+                if hasM[s, t]:
+                    wSM = nSM[s] * nSM[t] * h
+                    for q in range(3):
+                        ltot[q] = 0.0
+                        for g in range(Gn):
+                            ltot[q] += LaccM[s, t, g, q]
+                        ltot[q] /= wSM
+                    _fill(k, s, t, -wSM, aSM, bSM, mSM, TSM, ltot.copy(), zero3, i, omega, om_lo, om_hi, c_lo, c_hi,
+                          margin, delta, uc, Tc, cell, gb_, gc_, w_, X0_, s_, Lb_, Lc_, Lt_, kn_, X_, Z_, ood_,
+                          base_, e, gm, gT)
+                    for g in range(Gn):
+                        for q in range(3):
+                            LF[k, g, q] = LaccM[s, t, g, q] / wSM
+                    isM_[k] = True
+                    k += 1
+    return (cell[:k], gb_[:k], gc_[:k], w_[:k], X0_[:k], s_[:k], Lb_[:k], Lc_[:k], Lt_[:k], kn_[:k],
+            X_[:k], Z_[:k], ood_[:k], base_[:k], isM_[:k], LF[:k], n_coll, n_noM, nbad)
+
+
+@njit(cache=True)
 def _cheb(c, t):
     return c[0] + t * c[1] + (2 * t * t - 1) * c[2] + t * (4 * t * t - 3) * c[3]
 
 
 @njit(cache=True)
 def _gains(nodes, kn, X0s, ss, Lt, cell, gbs, gcs, ws, Lbs, Lcs, cuts_phys, omega, sigma_hat,
-           vinv, glx, glw, lev_r, out, iters, series, guard, tail_cut, bad):
-    """Accumulate sigma_hat * w * (gain - loss) of every pair into out (nc, G, 5)."""
+           vinv, glx, glw, lev_r, out, iters, series, guard, tail_cut, bad, LF):
+    """Accumulate sigma_hat * w * (gain - loss) of every pair into out (nc, G, 5).
+    LF (n, G, 3), if it has rows: fine-resolved losses of condensed rows, used
+    in place of (Lbs at gbs, Lcs at gcs)."""
     NPAN = 20
     NQ = glx.size
     R = cuts_phys.size + 1
@@ -417,6 +608,10 @@ def _gains(nodes, kn, X0s, ss, Lt, cell, gbs, gcs, ws, Lbs, Lcs, cuts_phys, omeg
             out[c, r, 0] += f * sc * m0
             out[c, r, 1] += f * sc * (X0 * m0 + s * m1)
             out[c, r, 4] += f * sc * (X0 * X0 * m0 + 2 * X0 * s * m1 + s * s * m2)
+        if LF.shape[0] > 0:
+            for g in range(LF.shape[1]):
+                out[c, g, 0] -= f * LF[k, g, 0]; out[c, g, 1] -= f * LF[k, g, 1]; out[c, g, 4] -= f * LF[k, g, 2]
+            continue
         gb, gc = gbs[k], gcs[k]
         out[c, gb, 0] -= f * Lbs[k, 0]; out[c, gb, 1] -= f * Lbs[k, 1]; out[c, gb, 4] -= f * Lbs[k, 2]
         out[c, gc, 0] -= f * Lcs[k, 0]; out[c, gc, 1] -= f * Lcs[k, 1]; out[c, gc, 4] -= f * Lcs[k, 2]
@@ -453,12 +648,24 @@ class FastRates:
         self.c_lo, self.c_hi = (np.ascontiguousarray(box[0], float), np.ascontiguousarray(box[1], float)) \
             if box is not None else (C_LO, C_HI)
 
-    def __call__(self, U, lam, ok):
+    def __call__(self, U, lam, ok, cond=None):
+        """cond: None, or (sup, lamS, okS) from slab_condense.Condenser -- the gain
+        then runs on each cell's condensed partition (_prepare_cond)."""
         t0 = time.perf_counter()
-        (cell, gb, gc, w, X0, s, Lb, Lc, Lt, kn, X, Z, ood, base, isM, n_coll, n_noM) = _prepare(
-            U, lam, ok, self.bounds, self.rho_floor, self.pair_thr, self.omega,
-            G.OMEGA_RANGE[0], G.OMEGA_RANGE[1], self.c_lo, self.c_hi, self.glx, self.glw, self.tab, 0.02,
-            self.delta, self.use_mt, self.mt_t, self.mt_c, self.mt_xlim)
+        if cond is None:
+            (cell, gb, gc, w, X0, s, Lb, Lc, Lt, kn, X, Z, ood, base, isM, n_coll, n_noM) = _prepare(
+                U, lam, ok, self.bounds, self.rho_floor, self.pair_thr, self.omega,
+                G.OMEGA_RANGE[0], G.OMEGA_RANGE[1], self.c_lo, self.c_hi, self.glx, self.glw, self.tab, 0.02,
+                self.delta, self.use_mt, self.mt_t, self.mt_c, self.mt_xlim)
+            LF = np.zeros((0, U.shape[1], 3))
+        else:
+            sup, lamS, okS = cond
+            (cell, gb, gc, w, X0, s, Lb, Lc, Lt, kn, X, Z, ood, base, isM, LF, n_coll, n_noM, nbad) = _prepare_cond(
+                U, lam, ok, self.bounds, sup, lamS, okS, self.rho_floor, self.pair_thr, self.omega,
+                G.OMEGA_RANGE[0], G.OMEGA_RANGE[1], self.c_lo, self.c_hi, self.glx, self.glw, self.tab, 0.02,
+                self.delta, self.use_mt, self.mt_t, self.mt_c, self.mt_xlim)
+            if nbad:
+                raise RuntimeError(f'{nbad} condensed pairs held fine loss without colliding super-groups')
         t1 = time.perf_counter()
         ood_x = ood[:0]
         if self.net is None:
@@ -486,7 +693,7 @@ class FastRates:
         bad = np.zeros(len(cell), np.bool_)
         _gains(np.ascontiguousarray(nodes), kn, X0, s, Lt, cell, gb, gc, w, Lb, Lc, self.cuts, self.omega,
                self.sigma_hat, G.VINV, G.GLX, G.GLW, G.LEV_R, out, self.iters, self.series, self.guard,
-               self.tail_cut, bad)
+               self.tail_cut, bad, LF)
         if bad.any():
             # gamma <= 0 or a non-finite tilt: neither gain nor loss was added; redo with exact labels
             ib = np.where(bad)[0]
@@ -495,7 +702,7 @@ class FastRates:
             bad2 = np.zeros(ib.size, np.bool_)
             _gains(nb, kn[ib], X0[ib], s[ib], Lt[ib], cell[ib], gb[ib], gc[ib], w[ib], Lb[ib], Lc[ib], self.cuts,
                    self.omega, self.sigma_hat, G.VINV, G.GLX, G.GLW, G.LEV_R, out, np.zeros(ib.size, np.int64),
-                   self.series, self.guard, 0.0, bad2)
+                   self.series, self.guard, 0.0, bad2, np.ascontiguousarray(LF[ib]) if LF.shape[0] else LF)
             self.stats['bad_exact'] += int(bad2.sum())
         t4 = time.perf_counter()
         tm = self.timers
