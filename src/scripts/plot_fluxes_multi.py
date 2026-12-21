@@ -105,6 +105,11 @@ ap.add_argument('--separate', action='store_true',
 ap.add_argument('--legend-all', action='store_true',
                 help='with --separate, put the quantity legend on EVERY panel '
                      '(default: first only, for side-by-side placement)')
+ap.add_argument('--ncols', type=int, default=None,
+                help='combined-figure only: panels per row (default: all in one '
+                     'row); e.g. --ncols 2 gives the 2x2 grid of plot_profiles_grid')
+ap.add_argument('--hpad', type=float, default=0.6,
+                help='combined-figure only: tight_layout h_pad between rows')
 ap.add_argument('--wpad', type=float, default=0.2,
                 help='combined-figure only: tight_layout w_pad, the horizontal '
                      'gap between panels in font-size units (default 0.2, '
@@ -236,12 +241,19 @@ if a.separate:
         plt.close(fig)
         print(f'Wrote {stem}_Ma{M}.{ext}')
 else:
-    fig, axes = plt.subplots(1, len(a.machs), squeeze=False,
-                             figsize=(figsize[0] * len(a.machs), figsize[1]))
-    axes = axes[0]
+    ncols = a.ncols or len(a.machs)
+    nrows = int(np.ceil(len(a.machs) / ncols))
+    fig, axes = plt.subplots(nrows, ncols, squeeze=False,
+                             figsize=(figsize[0] * ncols, figsize[1] * nrows))
+    axes = axes.ravel()
     for ax, M in zip(axes, a.machs):
         draw_panel(ax, M)
+    for ax in axes[len(a.machs):]:                 # blank any unused cells
+        ax.axis('off')
+    for i in range(len(a.machs)):                  # x label on the bottom row only
+        if i // ncols < nrows - 1 and i + ncols < len(a.machs):
+            axes[i].set_xlabel('')
     add_legend(axes[0])
-    fig.tight_layout(w_pad=a.wpad)
+    fig.tight_layout(w_pad=a.wpad, h_pad=a.hpad)
     fig.savefig(out)
     print(f'Wrote {out}')
