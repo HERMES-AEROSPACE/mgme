@@ -63,120 +63,189 @@ def _sort4(e):
 
 
 @njit(cache=True)
-def _prepare(U, lam, ok, bounds, rho_floor, pair_thr, omega, om_lo, om_hi, c_lo, c_hi,
-             glx, glw, tab, margin):
-    nc, Gn = U.shape[0], U.shape[1]
+def _vx2_mean(a, b, m, T):
+    """Per-particle <vx^2> of the truncated normal on [a, b]."""
+    s = math.sqrt(T)
+    ln = LOG_SQRT_2PI + math.log(s) + _log_diff_ndtr((a - m) / s, (b - m) / s)
+    pa = math.exp(-(a - m) ** 2 / (2 * T) - ln)
+    pb = math.exp(-(b - m) ** 2 / (2 * T) - ln)
+    return m * m + T + 2 * m * T * (pa - pb) + T * ((a - m) * pa - (b - m) * pb)
+
+
+@njit(cache=True)
+def _fill(k, gx, gy, w, ga, gbb, gm_, gT_, Pp, i, omega, om_lo, om_hi, c_lo, c_hi, glx, glw, tab, margin,
+          delta, uc, Tc, cell, gb_, gc_, w_, X0_, s_, Lb_, Lc_, Lt_, kn_, X_, Z_, ood_, base_, e, gm, gT):
+    """Row k of the pair arrays for the pair (gx, gy) of the group set (ga, gbb, gm_, gT_, Pp), weight w.
+    e, gm, gT: scratch."""
     p = 1.0 - omega
-    # upper bound on the pair count
-    npmax = nc * Gn * (Gn + 1) // 2
+    lb, lc = _loss_core_1d(Pp[gx], Pp[gy], omega, glx, glw, tab)
+    cell[k] = i; gb_[k] = gx; gc_[k] = gy; w_[k] = w
+    Lb_[k] = lb; Lc_[k] = lc
+    # ---- coords_from_groups (b = lower in-box mean)
+    ib, ic = gx, gy
+    mub = _vx_mean(ga[ib], gbb[ib], gm_[ib], gT_[ib])
+    muc = _vx_mean(ga[ic], gbb[ic], gm_[ic], gT_[ic])
+    if muc < mub:
+        ib, ic = ic, ib
+        mub, muc = muc, mub
+    s = math.sqrt(gT_[ib] + gT_[ic])
+    X0 = 0.5 * (mub + muc)
+    Z_[k, 0] = (muc - mub) / s
+    Z_[k, 1] = math.log(gT_[ib] / gT_[ic])
+    for q, gi in enumerate((ib, ic)):
+        lo, hi = _window(ga[gi], gbb[gi], gm_[gi], gT_[gi])
+        sq = math.sqrt(gT_[gi])
+        al = (lo - gm_[gi]) / sq
+        be = (hi - gm_[gi]) / sq
+        Z_[k, 2 + 2 * q] = math.asinh(al / 1.5)
+        Z_[k, 3 + 2 * q] = math.log(max(be - al, 1e-300))
+    X0_[k] = X0; s_[k] = s
+    # ---- groups_from_coords(z): the pair-frame groups
+    D = Z_[k, 0]
+    rho = 1.0 / (1.0 + math.exp(-Z_[k, 1]))
+    for q in range(2):
+        Tq = rho if q == 0 else 1.0 - rho
+        target = -0.5 * D if q == 0 else 0.5 * D
+        al = 1.5 * math.sinh(Z_[k, 2 + 2 * q])
+        wd = math.exp(Z_[k, 3 + 2 * q])
+        sq = math.sqrt(Tq)
+        a0 = sq * al; b0 = sq * (al + wd)
+        sh = target - _vx_mean(a0, b0, 0.0, Tq)
+        lo, hi = _window(a0 + sh, b0 + sh, sh, Tq)
+        e[2 * q] = lo; e[2 * q + 1] = hi
+        gm[q] = sh; gT[q] = Tq
+    _sort4(e)
+    kn_[k, 0] = e[0] - 10.0
+    for q in range(4):
+        kn_[k, 1 + q] = e[q]
+    kn_[k, 5] = e[3] + 10.0
+    # ---- network input (in_norm, features=True) and domain check
+    inside = True
+    for q in range(6):
+        v = Z_[k, q]
+        if q == 0:
+            v = math.sqrt(max(v, 0.0))
+        pad = margin * (c_hi[q] - c_lo[q])
+        if v < c_lo[q] - pad or v > c_hi[q] + pad:
+            inside = False
+        X_[k, q] = 2 * (v - c_lo[q]) / (c_hi[q] - c_lo[q]) - 1
+    X_[k, 6] = 2 * (omega - om_lo) / (om_hi - om_lo) - 1
+    if omega < om_lo - 1e-9 or omega > om_hi + 1e-9:
+        inside = False
+    ood_[k] = not inside
+    for q in range(4):
+        X_[k, 7 + q] = e[q] / 10.0
+    X_[k, 11] = gm[0] / 10.0; X_[k, 12] = gm[1] / 10.0
+    X_[k, 13] = math.sqrt(gT[0]); X_[k, 14] = math.sqrt(gT[1])
+    if delta:                                        # slab_delta.m_context: the cell Maxwellian in the pair frame
+        X_[k, 15] = (uc - X0) / s / 3.0
+        X_[k, 16] = math.log(Tc / (s * s))
+    # ---- pair-frame total loss: physical = s^2p [L0, X0 L0 + s L1, X0^2 L0 + 2 X0 s L1 + s^2 L2]
+    sc = s ** (2 * p)
+    t0 = (lb[0] + lc[0]) / sc
+    t1 = ((lb[1] + lc[1]) / sc - X0 * t0) / s
+    t2 = ((lb[2] + lc[2]) / sc - X0 * X0 * t0 - 2 * X0 * s * t1) / (s * s)
+    Lt_[k, 0] = t0; Lt_[k, 1] = t1; Lt_[k, 2] = t2
+    mu = t1 / t0
+    var = max((t2 / t0 - mu * mu) / 3.0, 0.05)
+    base_[k] = math.log(t0) - 0.5 * math.log(2 * math.pi * var)
+
+
+@njit(cache=True)
+def _prepare(U, lam, ok, bounds, rho_floor, pair_thr, omega, om_lo, om_hi, c_lo, c_hi,
+             glx, glw, tab, margin, delta):
+    """Pair arrays of every cell. Plain: the f pairs of the colliders, weight
+    n_b n_c (1/2 on the diagonal). delta (slab_delta, option 1): also the pairs
+    of the cell Maxwellian M on the same slab edges (outer slabs open to +-40
+    sigma), weight -m_b m_c; such a row adds +m_b m_c L_M - m_b m_c gain_M, so
+    the sum over rows is L(M) + sum f terms - sum M terms. A pair index is kept
+    for BOTH terms when either weight passes pair_thr of its cell total (the
+    slab_delta training rule), so the bracket is exactly zero at f = M."""
+    nc, Gn = U.shape[0], U.shape[1]
+    nf = NF + 2 if delta else NF
+    npmax = nc * Gn * (Gn + 1) // 2 * (2 if delta else 1)
     cell = np.empty(npmax, np.int64); gb_ = np.empty(npmax, np.int64); gc_ = np.empty(npmax, np.int64)
     w_ = np.empty(npmax); X0_ = np.empty(npmax); s_ = np.empty(npmax)
     Lb_ = np.empty((npmax, 3)); Lc_ = np.empty((npmax, 3))
     Lt_ = np.empty((npmax, 3))                       # pair-frame total loss (tilt target)
     kn_ = np.empty((npmax, 6))                       # knots
-    X_ = np.empty((npmax, NF)); Z_ = np.empty((npmax, 6))
+    X_ = np.empty((npmax, nf)); Z_ = np.empty((npmax, 6))
     ood_ = np.zeros(npmax, np.bool_); base_ = np.empty(npmax)
-    col = np.empty(Gn, np.int64)
-    am = np.empty(Gn); bm = np.empty(Gn); mm = np.empty(Gn); Tm = np.empty(Gn); nn = np.empty(Gn)
+    isM_ = np.zeros(npmax, np.bool_)
+    # per cell, indexed by the GLOBAL slab: f groups (nn = 0 for non-colliders) and M groups
+    am = np.empty(Gn); bm = np.empty(Gn); mm = np.empty(Gn); Tm = np.empty(Gn); nn = np.zeros(Gn)
     P = np.empty((Gn, 6))
-    e = np.empty(4)
-    gm = np.empty(2); gT = np.empty(2)
+    aM = np.empty(Gn); bM = np.empty(Gn); mM = np.empty(Gn); TM = np.empty(Gn); nM = np.zeros(Gn)
+    PM = np.empty((Gn, 6))
+    e = np.empty(4); gm = np.empty(2); gT = np.empty(2)
     k = 0
     n_coll = 0
+    n_noM = 0
     for i in range(nc):
         nk = 0
+        N = 0.0; Px = 0.0; E = 0.0
         for g in range(Gn):
+            nn[g] = 0.0
             if ok[i, g] and lam[i, g, 4] < -1e-12 and U[i, g, 0] > rho_floor:
-                col[nk] = g
-                am[nk] = bounds[g, 0]; bm[nk] = bounds[g, 1]
-                Tm[nk] = -1.0 / (2.0 * lam[i, g, 4])
-                mm[nk] = -lam[i, g, 1] / (2.0 * lam[i, g, 4])
-                nn[nk] = U[i, g, 0]
-                P[nk] = _params_nb(am[nk], bm[nk], mm[nk], Tm[nk])
+                am[g] = bounds[g, 0]; bm[g] = bounds[g, 1]
+                Tm[g] = -1.0 / (2.0 * lam[i, g, 4])
+                mm[g] = -lam[i, g, 1] / (2.0 * lam[i, g, 4])
+                nn[g] = U[i, g, 0]
+                P[g] = _params_nb(am[g], bm[g], mm[g], Tm[g])
                 nk += 1
+                if delta:
+                    N += nn[g]
+                    Px += nn[g] * _vx_mean(am[g], bm[g], mm[g], Tm[g])
+                    E += nn[g] * (_vx2_mean(am[g], bm[g], mm[g], Tm[g]) + 2.0 * Tm[g])
         n_coll += nk
         if nk == 0:
             continue
-        wsum = 0.0
-        for x in range(nk):
-            for y in range(x, nk):
-                wsum += nn[x] * nn[y] * (0.5 if x == y else 1.0)
-        for x in range(nk):
-            for y in range(x, nk):
-                w = nn[x] * nn[y] * (0.5 if x == y else 1.0)
-                if not (w > pair_thr * wsum):
+        wsf = 0.0
+        for x in range(Gn):
+            for y in range(x, Gn):
+                wsf += nn[x] * nn[y] * (0.5 if x == y else 1.0)
+        # ---- the cell Maxwellian on the same slab edges (slab_eq_sub.eq_slabs, from the fitted colliders)
+        haveM = False
+        uc = 0.0; Tc = 1.0
+        wsm = 0.0
+        if delta:
+            uc = Px / N
+            Tc = (E / N - uc * uc) / 3.0
+            haveM = Tc > 0.0 and math.isfinite(Tc)
+            if not haveM:
+                n_noM += 1
+        if haveM:
+            sc_ = math.sqrt(Tc)
+            for g in range(Gn):
+                a = uc - 40.0 * sc_ if g == 0 else bounds[g, 0]
+                b = uc + 40.0 * sc_ if g == Gn - 1 else bounds[g, 1]
+                nM[g] = 0.0
+                if not (b > a):
                     continue
-                lb, lc = _loss_core_1d(P[x], P[y], omega, glx, glw, tab)
-                cell[k] = i; gb_[k] = col[x]; gc_[k] = col[y]; w_[k] = w
-                Lb_[k] = lb; Lc_[k] = lc
-                # ---- coords_from_groups (b = lower in-box mean)
-                ib, ic = x, y
-                mub = _vx_mean(am[ib], bm[ib], mm[ib], Tm[ib])
-                muc = _vx_mean(am[ic], bm[ic], mm[ic], Tm[ic])
-                if muc < mub:
-                    ib, ic = ic, ib
-                    mub, muc = muc, mub
-                s = math.sqrt(Tm[ib] + Tm[ic])
-                X0 = 0.5 * (mub + muc)
-                Z_[k, 0] = (muc - mub) / s
-                Z_[k, 1] = math.log(Tm[ib] / Tm[ic])
-                for q, gi in enumerate((ib, ic)):
-                    lo, hi = _window(am[gi], bm[gi], mm[gi], Tm[gi])
-                    sq = math.sqrt(Tm[gi])
-                    al = (lo - mm[gi]) / sq
-                    be = (hi - mm[gi]) / sq
-                    Z_[k, 2 + 2 * q] = math.asinh(al / 1.5)
-                    Z_[k, 3 + 2 * q] = math.log(max(be - al, 1e-300))
-                X0_[k] = X0; s_[k] = s
-                # ---- groups_from_coords(z): the pair-frame groups
-                D = Z_[k, 0]
-                rho = 1.0 / (1.0 + math.exp(-Z_[k, 1]))
-                for q in range(2):
-                    Tq = rho if q == 0 else 1.0 - rho
-                    target = -0.5 * D if q == 0 else 0.5 * D
-                    al = 1.5 * math.sinh(Z_[k, 2 + 2 * q])
-                    wd = math.exp(Z_[k, 3 + 2 * q])
-                    sq = math.sqrt(Tq)
-                    a0 = sq * al; b0 = sq * (al + wd)
-                    sh = target - _vx_mean(a0, b0, 0.0, Tq)
-                    lo, hi = _window(a0 + sh, b0 + sh, sh, Tq)
-                    e[2 * q] = lo; e[2 * q + 1] = hi
-                    gm[q] = sh; gT[q] = Tq
-                _sort4(e)
-                kn_[k, 0] = e[0] - 10.0
-                for q in range(4):
-                    kn_[k, 1 + q] = e[q]
-                kn_[k, 5] = e[3] + 10.0
-                # ---- network input (in_norm, features=True) and domain check
-                inside = True
-                for q in range(6):
-                    v = Z_[k, q]
-                    if q == 0:
-                        v = math.sqrt(max(v, 0.0))
-                    pad = margin * (c_hi[q] - c_lo[q])
-                    if v < c_lo[q] - pad or v > c_hi[q] + pad:
-                        inside = False
-                    X_[k, q] = 2 * (v - c_lo[q]) / (c_hi[q] - c_lo[q]) - 1
-                X_[k, 6] = 2 * (omega - om_lo) / (om_hi - om_lo) - 1
-                if omega < om_lo - 1e-9 or omega > om_hi + 1e-9:
-                    inside = False
-                ood_[k] = not inside
-                for q in range(4):
-                    X_[k, 7 + q] = e[q] / 10.0
-                X_[k, 11] = gm[0] / 10.0; X_[k, 12] = gm[1] / 10.0
-                X_[k, 13] = math.sqrt(gT[0]); X_[k, 14] = math.sqrt(gT[1])
-                # ---- pair-frame total loss: physical = s^2p [L0, X0 L0 + s L1, X0^2 L0 + 2 X0 s L1 + s^2 L2]
-                sc = s ** (2 * p)
-                t0 = (lb[0] + lc[0]) / sc
-                t1 = ((lb[1] + lc[1]) / sc - X0 * t0) / s
-                t2 = ((lb[2] + lc[2]) / sc - X0 * X0 * t0 - 2 * X0 * s * t1) / (s * s)
-                Lt_[k, 0] = t0; Lt_[k, 1] = t1; Lt_[k, 2] = t2
-                mu = t1 / t0
-                var = max((t2 / t0 - mu * mu) / 3.0, 0.05)
-                base_[k] = math.log(t0) - 0.5 * math.log(2 * math.pi * var)
-                k += 1
+                aM[g] = a; bM[g] = b; mM[g] = uc; TM[g] = Tc
+                nM[g] = N * math.exp(_log_diff_ndtr((a - uc) / sc_, (b - uc) / sc_))
+                PM[g] = _params_nb(a, b, uc, Tc)
+            for x in range(Gn):
+                for y in range(x, Gn):
+                    wsm += nM[x] * nM[y] * (0.5 if x == y else 1.0)
+        for x in range(Gn):
+            for y in range(x, Gn):
+                h = 0.5 if x == y else 1.0
+                wf = nn[x] * nn[y] * h
+                wm = nM[x] * nM[y] * h if haveM else 0.0
+                if not (wf > pair_thr * wsf or wm > pair_thr * wsm):
+                    continue
+                if wf > 0.0:
+                    _fill(k, x, y, wf, am, bm, mm, Tm, P, i, omega, om_lo, om_hi, c_lo, c_hi, glx, glw, tab, margin,
+                          delta, uc, Tc, cell, gb_, gc_, w_, X0_, s_, Lb_, Lc_, Lt_, kn_, X_, Z_, ood_, base_, e, gm, gT)
+                    k += 1
+                if wm > 0.0:
+                    _fill(k, x, y, -wm, aM, bM, mM, TM, PM, i, omega, om_lo, om_hi, c_lo, c_hi, glx, glw, tab, margin,
+                          delta, uc, Tc, cell, gb_, gc_, w_, X0_, s_, Lb_, Lc_, Lt_, kn_, X_, Z_, ood_, base_, e, gm, gT)
+                    isM_[k] = True
+                    k += 1
     return (cell[:k], gb_[:k], gc_[:k], w_[:k], X0_[:k], s_[:k], Lb_[:k], Lc_[:k], Lt_[:k], kn_[:k],
-            X_[:k], Z_[:k], ood_[:k], base_[:k], n_coll)
+            X_[:k], Z_[:k], ood_[:k], base_[:k], isM_[:k], n_coll, n_noM)
 
 
 @njit(cache=True)
@@ -344,10 +413,12 @@ def _gains(nodes, kn, X0s, ss, Lt, cell, gbs, gcs, ws, Lbs, Lcs, cuts_phys, omeg
 
 
 class FastRates:
-    """k1_c for all cells in one call. net: a GainNet, or None for exact labels."""
+    """k1_c for all cells in one call. net: a GainNet, or None for exact labels.
+    A slab_delta net (17 inputs) runs the equilibrium-exact Delta form: f pairs
+    plus the cell Maxwellian's pairs at negative weight (see _prepare)."""
 
     def __init__(self, net, omega, sigma_hat, bounds, rho_floor, pair_thr=1e-14, dtype=np.float64,
-                 series=False, guard=0.5, tail_cut=0.0, loss_n=8):
+                 series=False, guard=0.5, tail_cut=0.0, loss_n=8, ood_share=1e-8):
         self.series, self.guard, self.tail_cut = bool(series), float(guard), float(tail_cut)
         self.net, self.omega, self.sigma_hat = net, float(omega), float(sigma_hat)
         self.bounds = np.ascontiguousarray(bounds, float)
@@ -356,16 +427,24 @@ class FastRates:
         self.glx, self.glw = _rules(int(loss_n), 1)[:2]
         self.tab = _j_table(1.0 - self.omega)
         self.timers = dict(prepare=0.0, net=0.0, gains=0.0, ood=0.0)
-        self.stats = dict(pairs=0, ood=0, colliders=0, groups=0, bad=0, bad_exact=0)
+        self.stats = dict(pairs=0, ood=0, colliders=0, groups=0, bad=0, bad_exact=0, pairs_M=0, no_M=0, ood_exact=0)
+        # a slab_delta net takes the 15 s192 inputs + the 2 M-context inputs
+        self.delta = net is not None and net.Ws[0].shape[1] == NF + 2
+        self.ood_share = float(ood_share)
         if net is not None and dtype != np.float64:
             _cast(net, dtype)
+        box = getattr(net, 'box', None) if net is not None else None
+        self.c_lo, self.c_hi = (np.ascontiguousarray(box[0], float), np.ascontiguousarray(box[1], float)) \
+            if box is not None else (C_LO, C_HI)
 
     def __call__(self, U, lam, ok):
         t0 = time.perf_counter()
-        (cell, gb, gc, w, X0, s, Lb, Lc, Lt, kn, X, Z, ood, base, n_coll) = _prepare(
+        (cell, gb, gc, w, X0, s, Lb, Lc, Lt, kn, X, Z, ood, base, isM, n_coll, n_noM) = _prepare(
             U, lam, ok, self.bounds, self.rho_floor, self.pair_thr, self.omega,
-            G.OMEGA_RANGE[0], G.OMEGA_RANGE[1], C_LO, C_HI, self.glx, self.glw, self.tab, 0.02)
+            G.OMEGA_RANGE[0], G.OMEGA_RANGE[1], self.c_lo, self.c_hi, self.glx, self.glw, self.tab, 0.02,
+            self.delta)
         t1 = time.perf_counter()
+        ood_x = ood[:0]
         if self.net is None:
             nodes = G.exact_nodes(Z, np.full(len(Z), self.omega))
             t2 = t3 = time.perf_counter()
@@ -374,8 +453,17 @@ class FastRates:
             nodes = np.asarray(Y, np.float64)
             nodes[:, :G.NN_] += base[:, None]
             t2 = time.perf_counter()
-            if ood.any():
-                nodes[ood] = G.exact_nodes(Z[ood], np.full(int(ood.sum()), self.omega))
+            if self.delta and ood.any():
+                # Delta: the open outer slabs of M put light M pairs just outside the input box
+                # (asinh(alpha) ~ -2.9 vs -2.78) at <~1e-9 of the cell's pair weight; the network
+                # extrapolates those (as slab_delta.delta_rates does) and only heavier OOD rows
+                # take exact labels. The rule sees only (z, |w|), so f = M stays exactly zero.
+                tot = np.bincount(cell, np.abs(w), U.shape[0])
+                ood_x = ood & (np.abs(w) > self.ood_share * tot[cell])
+            else:
+                ood_x = ood
+            if ood_x.any():
+                nodes[ood_x] = G.exact_nodes(Z[ood_x], np.full(int(ood_x.sum()), self.omega))
             t3 = time.perf_counter()
         out = np.zeros(U.shape)
         self.iters = np.zeros(len(cell), np.int64)
@@ -398,6 +486,7 @@ class FastRates:
         tm['prepare'] += t1 - t0; tm['net'] += t2 - t1; tm['ood'] += t3 - t2; tm['gains'] += t4 - t3
         st = self.stats
         st['pairs'] += len(cell); st['ood'] += int(ood.sum()); st['colliders'] += int(n_coll)
+        st['pairs_M'] += int(isM.sum()); st['no_M'] += int(n_noM); st['ood_exact'] += int(ood_x.sum())
         st['groups'] += U.shape[0] * U.shape[1]
         return out
 
