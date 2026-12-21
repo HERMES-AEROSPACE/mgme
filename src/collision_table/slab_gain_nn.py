@@ -50,6 +50,17 @@ NPAN = NI * NPI
 NN_ = NPAN * (Q + 1)               # nodes per function (80)
 CLIP = 60.0        # log d0 is clipped at max - CLIP (relative density e^-60)
 OMEGA_RANGE = (0.5, 1.0)
+BOX_LO = np.array([c[1] for c in COORDS])     # legacy input box (models without a stored box)
+BOX_HI = np.array([c[2] for c in COORDS])
+
+
+def make_box(lrho=None):
+    """(lo, hi) input box: the COORDS box with |lrho| widened to `lrho`
+    (log temperature ratio of the pair; Ma 10 shocks reach ~3.8)."""
+    lo, hi = BOX_LO.copy(), BOX_HI.copy()
+    if lrho is not None:
+        lo[1], hi[1] = -lrho, lrho
+    return lo, hi
 
 TN = np.cos(np.pi * (np.arange(Q + 1) + 0.5) / (Q + 1))[::-1]     # Chebyshev-Gauss nodes
 _V = np.polynomial.chebyshev.chebvander(TN, Q)
@@ -133,14 +144,14 @@ def geometry(z):
     return np.concatenate([e / 10.0, [gb.m / 10.0, gc.m / 10.0, np.sqrt(gb.T), np.sqrt(gc.T)]])
 
 
-def in_norm(z, omega, features=True):
-    """Network input: the 6 coordinates (sqrt D) and omega, mapped to ~[-1, 1],
-    plus (features=True) the pair-frame geometry."""
+def in_norm(z, omega, features=True, box=None):
+    """Network input: the 6 coordinates (sqrt D) and omega, mapped to ~[-1, 1]
+    over `box` (default: the legacy COORDS box), plus (features=True) the
+    pair-frame geometry."""
     z = np.atleast_2d(z)
     u = np.array(z, dtype=float, copy=True)
     u[:, 0] = np.sqrt(np.maximum(u[:, 0], 0.0))
-    lo = np.array([c[1] for c in COORDS])
-    hi = np.array([c[2] for c in COORDS])
+    lo, hi = box if box is not None else (BOX_LO, BOX_HI)
     u = 2 * (u - lo) / (hi - lo) - 1
     om = 2 * (np.atleast_1d(omega) - OMEGA_RANGE[0]) / (OMEGA_RANGE[1] - OMEGA_RANGE[0]) - 1
     parts = [u, om[:, None]]
@@ -174,20 +185,24 @@ def _same_box_maxwellian(groups, n):
     return [SlabGroup(g.a, g.b, u, T) for g in groups], N * np.diff(special.ndtr((e - u) / np.sqrt(T)))
 
 
-def make_data(tag, n_real=200000, n_jit=60000, n_max=40000, n_box=15000, seed=0, n_jobs=96):
+def make_data(tag, n_real=200000, n_jit=60000, n_max=40000, n_box=15000, seed=0, n_jobs=96,
+              lrho=None, extra=None, n_hot=0):
     """Training pairs (z, omega) from four sources, labelled in parallel:
     real   pairs of slab_train_v1 cells, at the cell's omega
     jit    real pairs with their coordinates jittered (coverage near real)
     max    pairs of the same-box Maxwellian of real cells (what equilibrium
            subtraction evaluates), weight > 1e-14 of the cell total
-    box    uniform in the coordinate box (thin coverage)"""
+    box    uniform in the coordinate box (thin coverage)
+    snap   (extra) pairs from saved run snapshots: a dict of arrays Z, OM
+    hot    real pairs with |lrho| > 2 pushed further out in |lrho| (n_hot)
+    lrho: widen the input box in log temperature ratio (stored with the data)."""
     from joblib import Parallel, delayed
     rng = np.random.default_rng(seed)
     D = _v1_arrays()
     g0 = D['cell_g0']
     cell_of_group = np.repeat(np.arange(g0.size - 1), np.diff(g0))
     grp = lambda g: SlabGroup(D['grp_a'][g], D['grp_b'][g], D['grp_m'][g], D['grp_T'][g])
-    lo = np.array([c[1] for c in COORDS]); hi = np.array([c[2] for c in COORDS])
+    lo, hi = make_box(lrho)
     Z, OM, SRC = [], [], []
     idx = rng.choice(D['pair_b'].size, min(n_real, D['pair_b'].size), replace=False)
     for k in idx:
@@ -212,17 +227,34 @@ def make_data(tag, n_real=200000, n_jit=60000, n_max=40000, n_box=15000, seed=0,
     for _ in range(n_box):
         u = rng.uniform(lo, hi); u[0] = u[0] ** 2
         Z.append(u); OM.append(rng.uniform(*OMEGA_RANGE)); SRC.append(3)
+    if extra is not None:
+        for z, om in zip(extra['Z'], extra['OM']):
+            Z.append(np.asarray(z, float)); OM.append(float(om)); SRC.append(5)
+    if n_hot:
+        pool = [k for k in range(len(idx)) if abs(Z[k][1]) > 2.0]
+        if extra is not None:
+            base = len(Z) - len(extra['Z'])
+            pool += [base + k for k in range(len(extra['Z'])) if abs(extra['Z'][k][1]) > 2.0]
+        for k in rng.choice(pool, n_hot):
+            u = Z[k].copy(); u[0] = np.sqrt(u[0])
+            u = u + sd * rng.standard_normal(6)
+            u[1] = np.sign(u[1]) * (abs(u[1]) + rng.uniform(0.0, 1.0))
+            u = np.clip(u, lo, hi); u[0] = u[0] ** 2
+            Z.append(u); OM.append(rng.uniform(*OMEGA_RANGE)); SRC.append(6)
     Z, OM, SRC = np.array(Z), np.array(OM), np.array(SRC)
-    print(f'{len(Z)} pairs: ' + ', '.join(f'{nm_} {np.sum(SRC == i)}' for i, nm_ in enumerate(['real', 'jit', 'max', 'box'])), flush=True)
+    names = ['real', 'jit', 'max', 'box', 'hard', 'snap', 'hot']
+    print(f'{len(Z)} pairs: ' + ', '.join(f'{nm_} {np.sum(SRC == i)}' for i, nm_ in enumerate(names) if np.any(SRC == i)), flush=True)
     t0 = time.perf_counter()
     res = Parallel(n_jobs=n_jobs, batch_size=64)(delayed(_label_job)(z, om) for z, om in zip(Z, OM))
     print(f'labels in {time.perf_counter() - t0:.0f} s', flush=True)
     Y = np.array([r[0] for r in res]); W = np.array([r[1] for r in res]); L = np.array([r[2] for r in res])
     t0 = time.perf_counter()
-    X = Parallel(n_jobs=n_jobs, batch_size=2048)(delayed(in_norm)(z[None], np.array([om])) for z, om in zip(Z, OM))
+    X = Parallel(n_jobs=n_jobs, batch_size=2048)(delayed(in_norm)(z[None], np.array([om]), True, (lo, hi))
+                                                 for z, om in zip(Z, OM))
     X = np.concatenate(X)
     print(f'features in {time.perf_counter() - t0:.0f} s', flush=True)
-    np.savez_compressed(os.path.join(RES, f'gain_nn_data_{tag}.npz'), Z=Z, OM=OM, Y=Y, W=W, L=L, src=SRC, X=X)
+    np.savez_compressed(os.path.join(RES, f'gain_nn_data_{tag}.npz'), Z=Z, OM=OM, Y=Y, W=W, L=L, src=SRC, X=X,
+                        box_lo=lo, box_hi=hi)
 
 
 def pair_error(net, X, Y, W, chunk=20000):
@@ -317,6 +349,7 @@ class GainNet:
         self.base = GainNet(os.path.join(RES, f"gain_nn_{str(f['base'])}.npz")) if 'base' in f.files else None
         self.features_any = self.features or (self.base is not None and self.base.features_any)
         self.kappa = float(f['kappa']) if 'kappa' in f.files else None
+        self.box = (f['box_lo'], f['box_hi']) if 'box_lo' in f.files else (BOX_LO, BOX_HI)
 
     def __call__(self, X):
         """X: in_norm(..., features=True) (sliced to 7 columns for nets without features)."""
@@ -342,6 +375,10 @@ def train(tag, width=384, depth=5, epochs=400, lr=2e-3, batch=512, seed=0, threa
     f = np.load(os.path.join(RES, f'gain_nn_data_{data or tag}.npz'))
     f = {k: f[k] for k in f.files}
     features = 'X' in f
+    if base and 'box_lo' in f:
+        bb = GainNet(os.path.join(RES, f'gain_nn_{base}.npz')).box
+        if not (np.allclose(bb[0], f['box_lo']) and np.allclose(bb[1], f['box_hi'])):
+            raise ValueError('base model and data use different input boxes')
     X = (f['X'] if features else in_norm(f['Z'], f['OM'], features=False)).astype(np.float32)
     Y, W = f['Y'], f['W']
     SRC = f['src']
@@ -414,6 +451,8 @@ def train(tag, width=384, depth=5, epochs=400, lr=2e-3, batch=512, seed=0, threa
                   f'p99 {np.quantile(er, .99):.1e}  {time.perf_counter() - t0:.0f} s', flush=True)
     res = {'n_layers': np.array(len([l for l in net if isinstance(l, torch.nn.Linear)])),
            'y_mu': y_mu, 'y_sd': y_sd, 'features': np.array(features)}
+    if 'box_lo' in f:
+        res['box_lo'], res['box_hi'] = f['box_lo'], f['box_hi']
     if base:
         res['base'] = np.array(base)
     if kappa:
@@ -515,7 +554,7 @@ def pair_gains(ld0_nodes, lt_nodes, z, omega, X0, s, cuts_phys, tilt=True, Ltot=
 OOD_COUNT = {'pairs': 0, 'ood': 0}
 
 
-def in_domain(Z, OM, margin=0.02, tol=1e-9):
+def in_domain(Z, OM, margin=0.02, tol=1e-9, box=None):
     """Rows whose coordinates (sqrt D) and omega lie inside the training box,
     widened by `margin` of each coordinate's range: open outer slabs sit at
     alpha ~ -12 (their window cut), a hair past the ya limit, where the
@@ -523,7 +562,7 @@ def in_domain(Z, OM, margin=0.02, tol=1e-9):
     Z = np.atleast_2d(Z)
     u = np.array(Z, dtype=float, copy=True)
     u[:, 0] = np.sqrt(np.maximum(u[:, 0], 0.0))
-    lo = np.array([c[1] for c in COORDS]); hi = np.array([c[2] for c in COORDS])
+    lo, hi = box if box is not None else (BOX_LO, BOX_HI)
     pad = margin * (hi - lo)
     om = np.atleast_1d(OM)
     return (((u >= lo - pad) & (u <= hi + pad)).all(1) & (om >= OMEGA_RANGE[0] - tol) & (om <= OMEGA_RANGE[1] + tol))
@@ -534,9 +573,10 @@ def model_nodes(net, Z, OM, fallback=True):
     fallback: pairs outside the training box get exact labels instead (the
     network extrapolates garbage there; a relaxing slab whose mean drifts far
     outside its box does leave the box)."""
-    Y = net(in_norm(Z, OM, features=True))
+    box = getattr(net, 'box', None)
+    Y = net(in_norm(Z, OM, features=True, box=box))
     out = np.empty_like(Y)
-    ood = ~in_domain(Z, OM) if fallback else np.zeros(len(Z), bool)
+    ood = ~in_domain(Z, OM, box=box) if fallback else np.zeros(len(Z), bool)
     OOD_COUNT['pairs'] += len(Z); OOD_COUNT['ood'] += int(ood.sum())
     if ood.any():
         out[ood] = exact_nodes(np.atleast_2d(Z)[ood], np.atleast_1d(OM)[ood])
