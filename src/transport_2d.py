@@ -156,7 +156,7 @@ def interface_fluxes(F, axis, pos, theta):
     return np.moveaxis(H, 0, axis)
 
 
-def divergence(Fx, Fy, dx, dy, pos_x, pos_y, theta, boundary=False):
+def divergence(Fx, Fy, dx, dy, pos_x, pos_y, theta, boundary=False, walls=(None, None), wall_flux=None):
     """-(dFx/dx + dFy/dy) on the interior cells: (Nx, Ny, G, 5).
 
     Fx ghost-padded along x (Nx + 2NG, Ny, G, 5), Fy along y (Nx, Ny + 2NG,
@@ -164,12 +164,20 @@ def divergence(Fx, Fy, dx, dy, pos_x, pos_y, theta, boundary=False):
     boundary=True also returns the net outflow through the domain edges,
     (G, 5) per unit time: sum over the edge faces of H . n times the face
     length, so that d/dt sum(U) dx dy = -outflow exactly (the update
-    telescopes)."""
+    telescopes).
+    walls: (low, high) wall_2d.WallY on the y edges, or None: the wall sets
+    the emitted groups' flux on its face. wall_flux: a dict that receives the
+    wall-face y-fluxes, {'y-': (Nx, G, 5), 'y+': ...}."""
     Hx = interface_fluxes(Fx, 0, pos_x, theta)                # (Nx+1, Ny, G, 5)
     k = -(Hx[1:] - Hx[:-1]) / dx
     out = (Hx[-1] - Hx[0]).sum(axis=0) * dy
     if Fy is not None:
         Hy = interface_fluxes(Fy, 1, pos_y, theta)            # (Nx, Ny+1, G, 5)
+        for wall, j, key in ((walls[0], 0, 'y-'), (walls[1], -1, 'y+')):
+            if wall is not None:
+                Hy[:, j] = wall.apply(Hy[:, j])
+                if wall_flux is not None:
+                    wall_flux[key] = Hy[:, j].copy()
         k = k - (Hy[:, 1:] - Hy[:, :-1]) / dy
         out = out + (Hy[:, -1] - Hy[:, 0]).sum(axis=0) * dx
     return (k, out) if boundary else k
@@ -224,7 +232,8 @@ def shifted_rows(F, m):
 def fill_ghosts(F, axis, bc, pos):
     """Ghost-pad interior fluxes F (Nx, Ny, G, 5) along `axis` with NG layers
     per side. bc: 'periodic'; ('shifted', m) (y only, see shifted_rows); or a
-    pair (low_spec, high_spec) of _pad_side specs. pos (G,): group moves in
+    pair (low_spec, high_spec) of _pad_side specs, or ('wall', WallY) on a y
+    edge (the wall face itself is then set in divergence(walls=)). pos (G,): group moves in
     +axis, i.e. enters through the low edge."""
     if bc == 'periodic':
         pad = [(0, 0)] * F.ndim
@@ -234,9 +243,16 @@ def fill_ghosts(F, axis, bc, pos):
         if axis != 1:
             raise ValueError("the 'shifted' BC is for the y axis")
         return shifted_rows(F, int(bc[1]))
-    lo, hi = bc
-    return np.concatenate([_pad_side(F, axis, 0, lo, pos), F,
-                           _pad_side(F, axis, 1, hi, ~pos)], axis=axis)
+    out = [None, F, None]
+    for side, spec, moves_in in ((0, bc[0], pos), (1, bc[1], ~pos)):
+        if isinstance(spec, tuple) and spec[0] == 'wall':
+            if axis != 1:
+                raise ValueError('walls are for the y axis')
+            g = spec[1].ghosts(F[:, 0], F[:, 1]) if side == 0 else spec[1].ghosts(F[:, -1], F[:, -2])
+            out[2 * side] = g[:, ::-1] if side == 0 else g         # nearest layer next to the edge
+        else:
+            out[2 * side] = _pad_side(F, axis, side, spec, moves_in)
+    return np.concatenate(out, axis=axis)
 
 
 def pad_periodic(A):

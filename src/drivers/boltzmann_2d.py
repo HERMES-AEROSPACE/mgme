@@ -3,6 +3,7 @@
     python -m src.drivers.boltzmann_2d                                # 4-group equilibrium, MC collide
     python -m src.drivers.boltzmann_2d --ic wave --collisions off --t-end 4
     python -m src.drivers.boltzmann_2d --shock 3 --cells 151,1 --collisions slab --t-end 50
+    python -m src.drivers.boltzmann_2d --plate 0.2 --kn 0.1 --outdir simulation_data_2d/plate
 
 Physical space is (x, y), with Nx x Ny cells. Velocity space is a fixed
 partition of vx x vy cuts (every group spans the whole vz range); a cut at
@@ -16,7 +17,16 @@ oblique plane wave or shock with tan(phi) = m dx / Ly on a strip of any Ny. Kine
 shock's group-upwinding BC applied through the flux ghosts
 (transport_2d.fill_ghosts): a group entering through an edge takes the flux
 of that edge's reservoir Maxwellian, a group leaving takes zero gradient.
-Reservoirs are (n, (ux, uy, uz), T) per edge.
+Reservoirs are (n, (ux, uy, uz), T) per edge. BC['y'] may also be a pair of
+per-edge kinds, each 'kinetic' or 'wall': a wall (wall_2d.WallY, parameters in
+WALLS) is diffuse with accommodation alpha over x_range and specular (a
+symmetry plane) elsewhere, and needs vy cuts symmetric about 0.
+
+The flat plate (--plate MACH --kn KN, plate_config): a plate of zero thickness
+and length L at zero incidence, upper half only. The bottom edge is the
+symmetry line, diffuse on 0 < x < L; the other three edges are kinetic with
+the freestream reservoir, which suits subsonic flow (each edge takes from
+outside only the groups that enter through it).
 
 The extruded 1-D shock (--shock MACH, shock_config): the production 1-D
 setup of config_1d (states, units, cosine-ramp IC, partition, dt) on Nx =
@@ -64,6 +74,7 @@ from ..physics.collide import collide
 from ..physics.maxent_batch import fit_cells_analytic
 from ..shock_helper import generate_regular_samples
 from ..transport_2d import divergence, fill_ghosts, group_fluxes, maxwellian_lam, upwind_signs
+from ..wall_2d import WallY
 from ..wall_bc import maxwellian_box
 
 KEY_TYPE = types.UniTuple(types.int64, 2)
@@ -75,6 +86,7 @@ CONFIG = {
     'PARTITION': {'vx_cuts': [0.0], 'vy_cuts': [0.0]},
     'BC': {'x': 'periodic', 'y': 'periodic', 'y_shift': 0},   # 'periodic' / 'kinetic'; y also 'shifted' (by y_shift cells in x)
     'RESERVOIRS': {},                             # kinetic edges: {'x-': (n, (ux, uy, uz), T), 'x+': ...}
+    'WALLS': {},                                  # wall edges: {'y-': {'T_w', 'u_w', 'alpha', 'x_range', 'order'}}
     'SIMULATION_PARAMS': {
         'collisions': 'mc',      # 'mc', 'slab' (slab gain network; groups must span all of vy),
                                  # 'box' (box-pair gain network; vx-vy box groups) or 'off'
@@ -91,11 +103,18 @@ CONFIG = {
         'ic_shock': None,        # ic='shock': dict(n1, u1, T1, n2, u2, T2, ramp=(xa, xb)), set by shock_config
         'zero_py_rates': False,  # zero the py collision rates (planar in x: by symmetry they are pure noise)
         'slab': {'model': 's192', 'dtype': 'float64', 'series': False, 'tail_cut': 0.0, 'loss_n': 8},
-        'box': {'model': 'box_lr_r8_long', 'threads': 32},
+        'box': {'model': 'box_lr_r8_long', 'threads': 32,
+                'linear': None,   # box_delta_* only: dict of BoxLinearRates options ({} = defaults) to use the
+                                  # linearized rate in near-equilibrium cells; optional 'ref': (ux, uy, T)
+                'poly': None},    # box_delta_* only: dict of BoxPolyRates options ({} = defaults): per-pair polynomial
+                                  # rates fitted to the operator at startup; optional 'states': [(ux, uy, T), ...]
         'ic_u': (0.3, -0.2),     # drift velocity for ic='drift'
         'ic_amp': 0.1,           # wave amplitude for ic='wave'
         'ic_k': (1, 1),          # wave numbers (in periods per box) for ic='wave'
         'output_every': 10,
+        'coll_every': 1,         # recompute the collision rates every this many steps and hold them in between
+                                 # (euler only). The steady state is unchanged; needs coll_every dt nu << 1
+        't_avg': None,           # accumulate time averages of U and of the wall fluxes from this time on
         'n_jobs': 32,
         'seed': None,            # seeds numba's RNG in every worker (reproducible MC)
     },
@@ -199,6 +218,64 @@ def shock_config(mach=None, vx_cuts=None, vy_cuts=(), Ny=1, dy=None, angle=0.0, 
     return cfg
 
 
+def plate_config(mach=0.2, kn=0.1, T_w=1.0, cells_per_L=20, upstream=1.5, downstream=1.5, height=2.0,
+                 vx_cuts=(-1.0, 0.0, 1.0), vy_cuts=(-1.0, 0.0, 1.0), vmax=4.5, omega=0.7, alpha=1.0, t_end=None):
+    """Subsonic flow over a flat plate at zero incidence, upper half domain.
+
+    Freestream n = 1, T = 1, u = mach * a with a = sqrt(5/6) (this code's
+    units); plate length L = lambda / kn with lambda = 1/sqrt(2) the
+    freestream VHS mean free path in lambda_ref. The plate is 0 < x < L on
+    y = 0; upstream, downstream and height are the margins in units of L.
+    downstream=0 runs the plate into the outlet. Square cells, L /
+    cells_per_L. t_end default: 3 flow-through times of the plate plus the
+    viscous time over its length, L^2 / nu_visc.
+    """
+    L = 1.0 / (math.sqrt(2.0) * kn)
+    u = mach * math.sqrt(5.0 / 6.0)
+    h = L / int(cells_per_L)
+    n_up, n_dn, Ny = (int(round(m * cells_per_L)) for m in (upstream, downstream, height))
+    Nx = n_up + int(cells_per_L) + n_dn
+    cfg = default_config()
+    cfg['GAS'].update(n0=1.0, T0=1.0, omega=float(omega), alpha=1.0)
+    cfg['PHYS_SPACE'].update(Nx=Nx, Ny=Ny, Lx=Nx * h, Ly=Ny * h, x0=-n_up * h, y0=0.0)
+    cfg['VELOCITY_SPACE'].update({k: (-float(vmax), float(vmax)) for k in ('cx_range', 'cy_range', 'cz_range')})
+    cfg['PARTITION'].update(vx_cuts=list(vx_cuts), vy_cuts=list(vy_cuts))
+    cfg['BC'].update(x='kinetic', y=['wall', 'kinetic'], y_shift=0)
+    free = (1.0, (u, 0.0, 0.0), 1.0)
+    cfg['RESERVOIRS'] = {'x-': free, 'x+': free, 'y+': free}
+    cfg['WALLS'] = {'y-': dict(T_w=float(T_w), u_w=0.0, alpha=float(alpha), x_range=(0.0, L))}
+    if t_end is None:
+        visc = 0.5 * (2.0 / math.sqrt(math.pi)) / math.sqrt(2.0)          # ~ c_bar lambda / 2
+        t_end = 3.0 * L / u + L * L / visc
+    cfg['SIMULATION_PARAMS'].update(ic='drift', ic_u=(u, 0.0), t_end=float(t_end), t_avg=0.6 * float(t_end),
+                                    output_every=100)
+    cfg['PLATE'] = dict(mach=float(mach), kn=float(kn), L=L, u=u, T_w=float(T_w))
+    return cfg
+
+
+def plate_surface(cfg, H, xc):
+    """Surface quantities on the plate from the wall-face y-flux H (Nx, G, 5):
+    x/L, shear tau (x-momentum given to the plate), pressure p, heat flux q
+    into the plate, Cf = tau / (n u^2 / 2), and the one-sided drag coefficient
+    Cd = mean Cf. Fluxes are in the solver's units, where the momentum flux
+    is n u^2 (so the density-weighted dynamic pressure is n u^2 / 2) and e is
+    |v|^2: q is twice the mass-specific energy flux."""
+    pl = cfg['PLATE']
+    on = (xc > 0.0) & (xc < pl['L'])
+    tot = H.sum(axis=1)[on]
+    qd = 0.5 * pl['u'] ** 2
+    tau = -tot[:, 1]
+    return dict(x=xc[on] / pl['L'], tau=tau, p=tot[:, 2], q=-tot[:, 4], Cf=tau / qd, Cd=float(tau.mean() / qd))
+
+
+def plate_free_molecular(cfg):
+    """Exact collisionless plate values: every arriving molecule comes from
+    the freestream, so tau = n u sqrt(T/pi)/2 and Cd = 2 tau / (n u^2)."""
+    u = cfg['PLATE']['u']
+    tau = 0.5 * u / math.sqrt(math.pi)
+    return dict(tau=tau, Cd=tau / (0.5 * u * u))
+
+
 def shock_normal_coord(st, x, y):
     """s = distance along the shock normal (0 at the ramp centre line)."""
     phi = math.radians(st.get('angle', 0.0))
@@ -280,9 +357,26 @@ def collision_rates(U, lam, ok, bounds, cfg, step):
     return k
 
 
-def boundary_fluxes(cfg, bounds):
+def wall_specs(cfg, bounds, xc):
+    """(low, high) y-edge walls (WallY or None) from BC['y'] and WALLS."""
+    kind = cfg['BC']['y']
+    if isinstance(kind, str):
+        return None, None
+    out = []
+    for side, k in zip('-+', kind):
+        if k != 'wall':
+            out.append(None)
+            continue
+        w = cfg['WALLS']['y' + side]
+        lo, hi = w.get('x_range') or (-math.inf, math.inf)
+        alpha = np.where((xc > lo) & (xc < hi), float(w.get('alpha', 1.0)), 0.0)
+        out.append(WallY(bounds, side, alpha, T_w=w.get('T_w', 1.0), u_w=w.get('u_w', 0.0), order=w.get('order', 2)))
+    return tuple(out)
+
+
+def boundary_fluxes(cfg, bounds, walls=(None, None)):
     """Ghost specs per axis for fill_ghosts: 'periodic' or a (low, high)
-    pair of ('kinetic', reservoir flux along that axis)."""
+    pair of ('kinetic', reservoir flux along that axis) or ('wall', WallY)."""
     out = {}
     for ax in ('x', 'y'):
         kind = cfg['BC'][ax]
@@ -292,10 +386,14 @@ def boundary_fluxes(cfg, bounds):
         if kind == 'shifted' and ax == 'y':
             out[ax] = ('shifted', int(cfg['BC'].get('y_shift', 0)))
             continue
-        if kind != 'kinetic':
-            raise ValueError(f"BC {ax} must be 'periodic' or 'kinetic', not {kind!r}")
+        kinds = (kind, kind) if isinstance(kind, str) else tuple(kind)
+        if len(kinds) != 2 or any(k != 'kinetic' and not (k == 'wall' and ax == 'y') for k in kinds):
+            raise ValueError(f"BC {ax} must be 'periodic', 'kinetic' or (y only) a pair of 'kinetic'/'wall', not {kind!r}")
         specs = []
-        for side in '-+':
+        for side, k, wall in zip('-+', kinds, walls):
+            if k == 'wall':
+                specs.append(('wall', wall))
+                continue
             n, u, T = cfg['RESERVOIRS'][ax + side]
             Ur = np.array([maxwellian_box(n, u, T, b)[0] for b in bounds])
             lam = np.broadcast_to(maxwellian_lam(u, T), Ur.shape).copy()
@@ -324,7 +422,10 @@ def run(cfg=None, outdir=None, verbose=True, max_steps=0):
     yc = phys.get('y0', 0.0) + (np.arange(Ny) + 0.5) * dy
     if not y_transport and cfg['BC']['y'] not in ('periodic', 'shifted'):
         raise ValueError('a single row (Ny = 1) needs a periodic or shifted y BC')
-    bc = boundary_fluxes(cfg, bounds)
+    walls = wall_specs(cfg, bounds, xc)
+    if any(w is not None for w in walls) and Ny < 2:
+        raise ValueError('a wall needs at least two rows of cells')
+    bc = boundary_fluxes(cfg, bounds, walls)
 
     omega, n0, T0 = float(gas['omega']), float(gas['n0']), float(gas['T0'])
     vx_max = float(np.max(np.abs(bounds[:, 0:2])))
@@ -343,6 +444,10 @@ def run(cfg=None, outdir=None, verbose=True, max_steps=0):
         slab = slab_collisions(cfg, bounds)
     elif collisions == 'box':
         slab = box_collisions(cfg, bounds)
+        if hasattr(slab, 'degree'):
+            say(f'polynomial pair rates (degree {slab.degree}) built in {slab.build_time:.0f} s')
+        elif hasattr(slab, 'build_time'):
+            say(f'linearized box rate built in {slab.build_time:.0f} s about u ({slab.u0[0]:.3g}, {slab.u0[1]:.3g}), T {2*slab.T0:.3g}')
     n_steps = int(math.ceil(float(sp['t_end']) / dt))
     if max_steps:
         n_steps = min(n_steps, max_steps)
@@ -374,26 +479,41 @@ def run(cfg=None, outdir=None, verbose=True, max_steps=0):
     integrator = sp.get('integrator', 'euler')
     if integrator not in ('euler', 'ssprk2'):
         raise ValueError(f"integrator must be 'euler' or 'ssprk2', not {integrator!r}")
+    coll_every = int(sp.get('coll_every') or 1)
+    if coll_every > 1 and integrator != 'euler':
+        raise ValueError('coll_every > 1 is for steady runs with the euler integrator')
+    if coll_every * dt > 0.5 / nu_max and collisions != 'off':
+        raise ValueError(f'coll_every dt = {coll_every*dt:.3g} exceeds half a collision time (1/nu = {1/nu_max:.3g})')
 
     def rhs(U, step, lam_prev):
         """dU/dt (Nx, Ny, G, 5), plus this stage's fit (warm start, diagnostics)."""
         Uf = U.reshape(Nx * Ny, G, 5)
         lam, ok = fit_cells_analytic(Uf, lam_prev, bounds, sp['rho_floor'], sp['n_sigma'])
-        k = np.zeros_like(Uf)
-        if collisions == 'mc':
-            k += collision_rates(Uf, lam, ok, bounds, cfg, step)
+        if collisions != 'off' and coll_every > 1 and (step - 1) % coll_every and 'coll' in last_rhs:
+            k = last_rhs['coll'].reshape(Uf.shape)
+        elif collisions == 'mc':
+            k = collision_rates(Uf, lam, ok, bounds, cfg, step)
         elif collisions in ('slab', 'box'):
-            k += slab(Uf, lam, ok)
+            k = slab(Uf, lam, ok)
+        else:
+            k = np.zeros_like(Uf)
         if sp.get('zero_py_rates'):
             k[:, :, 2] = 0.0
         Fx, Fy = group_fluxes(Uf, lam, ok, bounds, True)
         Fx = fill_ghosts(Fx.reshape(Nx, Ny, G, 5), 0, bc['x'], pos_x)
         Fy = fill_ghosts(Fy.reshape(Nx, Ny, G, 5), 1, bc['y'], pos_y) if y_transport else None
-        k_f, out = divergence(Fx, Fy, dx, dy, pos_x, pos_y, sp['theta'], boundary=True)
+        k_f, out = divergence(Fx, Fy, dx, dy, pos_x, pos_y, sp['theta'], boundary=True, walls=walls,
+                              wall_flux=wall_flux)
         last_rhs.update(coll=k.reshape(Nx, Ny, G, 5), transport=k_f)
         return k_f + k.reshape(Nx, Ny, G, 5), lam, ok, out.sum(axis=0)
 
     last_rhs = {}
+    wall_flux = {}                              # wall-face y-fluxes of the last stage
+    t_avg = sp.get('t_avg')
+    avg = dict(n=0, U=np.zeros_like(U))
+    is_plate = 'PLATE' in cfg
+    if is_plate:
+        hist['Cd'] = []
 
     def check_finite(U_new, U_prev, lam_prev, step):
         """Stop at the first non-finite state, saving the pre-step state, its warm-start
@@ -425,6 +545,11 @@ def run(cfg=None, outdir=None, verbose=True, max_steps=0):
             U = 0.5 * U + 0.5 * (U1 + dt * k2)
             outflow += 0.5 * dt * (out1 + out2)
         check_finite(U, U_prev, lam_prev, step)
+        if t_avg is not None and step * dt >= t_avg:
+            avg['n'] += 1
+            avg['U'] += U
+            for key, H in wall_flux.items():
+                avg[key] = avg.get(key, 0.0) + H
 
         if step % every == 0 or step == n_steps:
             tot = U.sum(axis=(0, 1, 2)) * cell_area
@@ -435,15 +560,25 @@ def run(cfg=None, outdir=None, verbose=True, max_steps=0):
             cons = float(np.max(np.abs(tot - tot0 + outflow)[[0, 1, 2, 4]] / np.abs(tot0[[0, 4]]).max()))
             for key, v in zip(hist, (step * dt, rel[0], tot[1] - tot0[1], tot[2] - tot0[2], rel[4], dev, n_fail, cons)):
                 hist[key].append(v)
-            say(f't {step*dt:7.3f}  mass {rel[0]:+.2e}  dpx {tot[1]-tot0[1]:+.2e}  dpy {tot[2]-tot0[2]:+.2e}  '
+            plate_msg = ''
+            if is_plate:
+                hist['Cd'].append(plate_surface(cfg, wall_flux['y-'], xc)['Cd'])
+                plate_msg = f"Cd {hist['Cd'][-1]:.4f}  "
+            if 'full_cells_last' in getattr(slab, 'stats', {}):
+                plate_msg += f"full-rate cells {slab.stats['full_cells_last']}  "
+            say(f't {step*dt:7.3f}  {plate_msg}mass {rel[0]:+.2e}  dpx {tot[1]-tot0[1]:+.2e}  dpy {tot[2]-tot0[2]:+.2e}  '
                 f'e {rel[4]:+.2e}  cons {cons:.1e}  max|dn_g|/n_g {dev:.2e}  fit fails {n_fail}  '
                 f'({time.perf_counter()-wall_t0:.0f} s)', flush=True)
             if outdir:
                 np.save(os.path.join(outdir, f'U{step}.npy'), U)
                 np.savez(os.path.join(outdir, 'history.npz'), **{k_: np.array(v) for k_, v in hist.items()})
+                if avg['n']:
+                    np.savez(os.path.join(outdir, 'average.npz'), xc=xc, yc=yc, n=avg['n'],
+                             **{k_: v / avg['n'] for k_, v in avg.items() if k_ != 'n'})
 
     return dict(U=U, U0=U0, bounds=bounds, dt=dt, dx=dx, dy=dy, xc=xc, yc=yc, n_steps=n_steps,
-                outflow=outflow, hist={k_: np.array(v) for k_, v in hist.items()})
+                outflow=outflow, wall_flux=wall_flux,
+                average={k_: v / avg['n'] for k_, v in avg.items() if k_ != 'n'} if avg['n'] else None, hist={k_: np.array(v) for k_, v in hist.items()})
 
 
 def slab_collisions(cfg, bounds):
@@ -474,6 +609,32 @@ def box_collisions(cfg, bounds):
     omega = float(gas['omega'])
     sigma_hat = 0.5 ** (0.5 - omega) / special.gamma(2.5 - omega)
     path = os.path.join(os.path.dirname(__file__), '..', 'collision_table', 'results', f"{o['model']}.pt")
+    if o['model'].startswith('box_delta'):              # equilibrium-exact Delta form
+        from ..collision_table.box_delta import BoxDeltaRates
+        full = BoxDeltaRates(path[:-3] + '.npz', omega, sigma_hat, bounds, sp['rho_floor'], PAIR_THR, threads=o.get('threads'))
+        states = [(u[0], u[1], T) for _, u, T in cfg['RESERVOIRS'].values()]
+        states += [(w.get('u_w', 0.0), 0.0, w.get('T_w', 1.0)) for w in cfg['WALLS'].values()]
+        if o.get('poly') is not None:
+            if o.get('linear') is not None:
+                raise ValueError('box.linear and box.poly exclude each other')
+            from ..collision_table.box_poly import BoxPolyRates
+            opt = dict(o['poly'])
+            states = opt.pop('states', None) or states
+            if not states:
+                raise ValueError("box.poly needs 'states': [(ux, uy, T), ...] without reservoirs or walls")
+            return BoxPolyRates(full, states, n_sigma=sp['n_sigma'], threads=o.get('threads'), **opt)
+        if o.get('linear') is None:
+            return full
+        from ..collision_table.box_linear import BoxLinearRates
+        opt = dict(o['linear'])
+        ref = opt.pop('ref', None)
+        if ref is None:                                 # midrange of the reservoir and wall states
+            if not states:
+                raise ValueError("box.linear needs 'ref': (ux, uy, T) without reservoirs or walls")
+            ref = 0.5 * (np.min(states, axis=0) + np.max(states, axis=0))
+        return BoxLinearRates(full, ref[:2], 0.5 * ref[2], n_sigma=sp['n_sigma'], **opt)
+    if o.get('linear') is not None or o.get('poly') is not None:
+        raise ValueError('box.linear and box.poly need a box_delta_* model')
     return BoxRates(path, omega, sigma_hat, bounds, sp['rho_floor'], PAIR_THR, threads=o.get('threads'))
 
 
@@ -492,6 +653,16 @@ def main(argv=None):
     ap.add_argument('--vy-cuts', help='comma-separated, must include 0')
     ap.add_argument('--seed', type=int)
     ap.add_argument('--integrator', choices=['euler', 'ssprk2'])
+    ap.add_argument('--plate', type=float, metavar='MACH', help='flat plate at this freestream Mach number (plate_config)')
+    ap.add_argument('--kn', type=float, default=0.1, help='--plate: Knudsen number lambda / L')
+    ap.add_argument('--cells-per-L', type=int, default=20, help='--plate: cells along the plate')
+    ap.add_argument('--margins', default='1.5,1.5,2', help='--plate: UPSTREAM,DOWNSTREAM,HEIGHT in plate lengths')
+    ap.add_argument('--coll-every', type=int, help='hold the collision rates for this many steps (steady runs)')
+    ap.add_argument('--box-model', help="collisions='box': network name in collision_table/results")
+    ap.add_argument('--box-linear', action='store_true',
+                    help='box_delta_* models: linearized rate in near-equilibrium cells, the full operator elsewhere')
+    ap.add_argument('--box-poly', type=int, metavar='DEGREE',
+                    help='box_delta_* models: per-pair polynomial rates of this degree, fitted at startup')
     a = ap.parse_args(argv)
     vx = [float(v) for v in a.vx_cuts.split(',')] if a.vx_cuts else None
     vy = [float(v) for v in a.vy_cuts.split(',')] if a.vy_cuts else []
@@ -499,14 +670,27 @@ def main(argv=None):
         ny = int(a.cells.split(',')[1]) if a.cells else 1
         cfg = shock_config(a.shock, vx, vy, Ny=ny, angle=a.angle)
         a.cells = a.vx_cuts = a.vy_cuts = None
+    elif a.plate:
+        up, down, height = (float(v) for v in a.margins.split(','))
+        cfg = plate_config(a.plate, a.kn, cells_per_L=a.cells_per_L, upstream=up, downstream=down, height=height)
+        if a.t_end:
+            cfg['SIMULATION_PARAMS']['t_avg'] = 0.6 * a.t_end
+        if a.cells:
+            ap.error('--plate sets its own grid: use --cells-per-L')
     else:
         cfg = default_config()
     sp = cfg['SIMULATION_PARAMS']
     for key, val in (('t_end', a.t_end), ('collisions', a.collisions), ('ic', a.ic),
                      ('n_coll', a.n_coll), ('seed', a.seed),
-                     ('integrator', a.integrator)):
+                     ('integrator', a.integrator), ('coll_every', a.coll_every)):
         if val is not None:
             sp[key] = val
+    if a.box_model:
+        sp['box']['model'] = a.box_model
+    if a.box_linear:
+        sp['box']['linear'] = {}
+    if a.box_poly:
+        sp['box']['poly'] = {'degree': a.box_poly}
     if a.cells:
         cfg['PHYS_SPACE']['Nx'], cfg['PHYS_SPACE']['Ny'] = (int(v) for v in a.cells.split(','))
     if a.vx_cuts:
