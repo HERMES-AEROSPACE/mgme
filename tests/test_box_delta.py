@@ -21,14 +21,14 @@ def test_zero_at_equilibrium_and_conservative():
     W = np.array([maxwellian_box(1.0, (0.0, 0.0, 0.0), 1.2, x)[0] for x in b])
     U = np.stack([M, np.where((b[:, 2] >= 0)[:, None], W, M)])
     lam, ok = fit_cells_analytic(U, np.zeros_like(U), b, 1e-5, 4.0)
-    op = BoxDeltaRates(NET, 0.7, 1.0, b, 1e-5, threads=4)
+    op = BoxDeltaRates(0.7, 1.0, b, 1e-5, threads=4)
     k = op(U, lam, ok)
     assert np.abs(k[0]).max() < 1e-7
     assert np.abs(k[1]).max() > 1e-3
     assert np.abs(k.sum(1)).max() < 1e-13
     assert op.stats['bad'] == 0
     with pytest.raises(ValueError):
-        BoxDeltaRates(NET, 1.0, 1.0, b, 1e-5)
+        BoxDeltaRates(1.0, 1.0, b, 1e-5)
 
 
 def test_maxwellian_rows_share_axis_nodes_exactly():
@@ -57,14 +57,13 @@ def test_maxwellian_rows_share_axis_nodes_exactly():
 
 
 @pytest.fixture(scope='module')
-def linear_op():
+def teacher():
     if not os.path.exists(NET):
         pytest.skip('no trained network')
     from src.collision_table.box_delta import BoxDeltaRates
-    from src.collision_table.box_linear import BoxLinearRates
     v = (-4.5, 4.5)
     b = partition_bounds([-1.0, 0.0, 1.0], [-1.0, 0.0, 1.0], {'cx_range': v, 'cy_range': v, 'cz_range': v})
-    return BoxLinearRates(BoxDeltaRates(NET, 0.7, 1.0, b, 1e-5, threads=4), (0.1, 0.0), 0.5)
+    return BoxDeltaRates(0.7, 1.0, b, 1e-5, threads=4)
 
 
 def _mix(b, states):
@@ -76,37 +75,10 @@ def _mix(b, states):
     return np.array(out)
 
 
-def test_linearized_rate_matches_full_near_equilibrium(linear_op):
-    op = linear_op
-    U = _mix(op.bounds, [((1.0, 0.18, 0.0, 1.0), (1.0, 0.14, 0.0, 1.0)), ((1.3, 0.05, 0.01, 1.02), (1.32, 0.08, 0.0, 1.0)),
-                         ((0.9, 0.2, 0.0, 1.0), (0.9, 0.2, 0.0, 1.0))])
-    lam, ok = fit_cells_analytic(U, np.zeros_like(U), op.bounds, 1e-5, 4.0)
-    k, ref = op(U, lam, ok), op.full(U, lam, ok)
-    assert op.stats['full_cells_last'] == 0
-    assert np.abs(k[:2] - ref[:2]).max() < 0.02 * np.abs(ref[:2]).max(axis=(1, 2)).min()
-    assert np.abs(k[2]).max() < 1e-7                                   # exactly Maxwellian
-    assert np.abs(k.sum(1)).max() < 1e-10
-
-
-def test_linearized_rate_falls_back_to_full(linear_op):
-    op = linear_op
-    U = _mix(op.bounds, [((1.0, 0.18, 0.0, 1.0), (1.0, 0.14, 0.0, 1.0)),   # near equilibrium
-                         ((1.0, 0.6, 0.0, 1.3), (1.0, -0.4, 0.0, 0.8)),    # large departure
-                         ((1.0, 0.9, 0.0, 1.0), (1.0, 0.9, 0.0, 1.0))])    # Maxwellian outside the (u, T) range
-    lam, ok = fit_cells_analytic(U, np.zeros_like(U), op.bounds, 1e-5, 4.0)
-    k = op(U, lam, ok)
-    assert op.stats['full_cells_last'] == 2
-    assert np.array_equal(k[1:], op.full(U[1:], lam[1:], ok[1:]))
-    M = np.full((1, 16, 5), 1e-3); M[..., 0] = 1e-7                    # a group f fills and M leaves empty
-    n, u, T = np.ones(1), np.array([[0.1, 0.0, 0.0]]), np.array([0.5])
-    V = M.copy(); V[0, 3, 0] = 1e-4
-    assert not op.near_equilibrium(V, M, n, u, T)[0]
-
-
-def test_polynomial_pair_rates(linear_op):
+def test_polynomial_pair_rates(teacher):
     """Fitted on random mixtures: accurate on unseen cells, exact at f = M, conservative."""
     from src.collision_table.box_poly import BoxPolyRates
-    full = linear_op.full
+    full = teacher
     op = BoxPolyRates(full, [(0.2, 0.0, 1.0), (0.0, 0.0, 1.0)], degree=2, n_train=400, threads=4)
     U = _mix(op.bounds, [((1.0, 0.5, 0.0, 1.2), (1.0, -0.3, 0.0, 0.9)), ((2.0, 0.0, 0.0, 1.0), (1.5, 0.4, 0.1, 1.0)),
                          ((0.9, 0.2, 0.0, 1.0), (0.9, 0.2, 0.0, 1.0))])
@@ -118,11 +90,11 @@ def test_polynomial_pair_rates(linear_op):
     assert np.abs(k.sum(1)).max() < 1e-11
 
 
-def test_low_rank_pair_rates(linear_op):
+def test_low_rank_pair_rates(teacher):
     """The low-rank gain: close to the pair-by-pair polynomial, exact at f = M, conservative."""
     from src.collision_table.box_poly import BoxPolyRates
     from src.collision_table.box_poly_lowrank import BoxPolyLowRankRates
-    full, states = linear_op.full, [(0.2, 0.0, 1.0), (0.0, 0.0, 1.0)]
+    full, states = teacher, [(0.2, 0.0, 1.0), (0.0, 0.0, 1.0)]
     kw = dict(degree=2, n_train=400, threads=4)
     U = _mix(full.bounds, [((1.0, 0.5, 0.0, 1.2), (1.0, -0.3, 0.0, 0.9)), ((2.0, 0.0, 0.0, 1.0), (1.5, 0.4, 0.1, 1.0)),
                            ((0.9, 0.2, 0.0, 1.0), (0.9, 0.2, 0.0, 1.0))])

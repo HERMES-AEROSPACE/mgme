@@ -41,12 +41,6 @@ SIMULATION_PARAMS = {
     # sample nodes (see generate_regular_samples) this drives the spurious
     # downstream tau_xx from ~+1.5% to ~+0.14% (7 groups, measured in 0-D).
     'n_sigma': 4.0,
-    # Collision operator: 'mc' = sample grids + collide() (Monte Carlo);
-    # 'surrogate' = pair-polynomial model (physics/collide_surrogate), trained
-    # by collision_table/shock_pair for ONE partition, so it needs
-    # AMR['fixed_partition_cuts'] to reproduce that partition.
-    'collision_model': 'mc',
-    'surrogate_model': None,
     # KT central-scheme minmod limiter parameter. theta=1 is most
     # dissipative (TVD), theta=2 is least dissipative (still TVD for the
     # generalized minmod). Lower theta -> smoother, higher -> sharper.

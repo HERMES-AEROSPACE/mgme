@@ -1,24 +1,22 @@
-"""Batched numba collision step for the slab gain network (same math as
-slab_shock.slab_rates_chunk + slab_gain_nn.pair_gains, minus the per-pair
-Python).
+"""The slab collision operator: 1-D (vx-slab) groups, equilibrium-exact network gain, exact loss.
 
 One step, all cells:
-  1. _prepare (numba): colliders per cell, the pair list, the exact physical
-     losses (slab_labels._loss_core_1d), pair-frame coordinates z, shift X0,
-     scale s, the pair-frame groups' windows, network inputs (in_norm with
-     geometry features), the in-domain flag and the log-d0 baseline.
-  2. one network call on every pair.
+  1. _prepare (numba): colliders per cell; the pair list of f AND of the cell's
+     Maxwellian M cut at the same slab edges; exact losses (f: slab_labels, M:
+     the slab_mtable interpolation table); pair-frame coordinates, network inputs.
+  2. one network call on every pair (slab_gain_nn.GainNet, trained by slab_delta).
   3. _gains (numba): per pair, Chebyshev panels -> Gauss pieces cut at the
      receiver edges, conservation tilt to the exact loss totals, binning into
-     receivers, back to the physical frame, accumulated into the cell rates.
+     receivers, accumulated into the cell rates.
 
-Difference from the reference path: the tilt targets (and the baseline) use
-the PHYSICAL-frame batch loss mapped into the pair frame, instead of a second
-pair_loss on the groups rebuilt from z. Same quantity up to rounding (the
-loss is translation- and scale-equivariant); conservation per cell becomes
-exact by construction instead of to the two losses' agreement.
+    rate = L(M) - L(f) + sum over pairs of [n_b n_c gain(f pair) - m_b m_c gain(M pair)]
+
+is zero at f = M whatever the network's error, and conserves mass, momentum and
+energy per cell. Pairs outside the network's training range take exact labels.
+Reference implementation, pair by pair in Python: slab_delta.delta_rates.
 """
 import math
+import os
 import time
 
 import numpy as np
@@ -27,12 +25,17 @@ from numba import njit
 from . import slab_gain_nn as G
 from .slab_labels import _j_table, _log_diff_ndtr, _loss_core_1d, _params_nb, _rules
 from .slab_mtable import MTable, m_pair_loss
-from .slab_pair_tt import COORDS
 
+MODEL = 'delta_w256_e1000_c2'      # results/gain_nn_<MODEL>.npz
+PAIR_THR = 1e-14                   # pairs below this share of the cell's pair weight are skipped
+OOD_SHARE = 1e-8                   # out-of-range pairs above this share take exact labels
+LOSS_N = 6                         # Gauss points per panel of the f losses (7e-8 of own loss; 4 is too coarse)
+TAIL_CUT = 40.0                    # skip gain sub-panels below e^-40 of the pair's peak (exact to 1e-13)
+SERIES_MAX = 0.5                   # largest |be u| of the power-series tilt; beyond it, plain Newton
 LOG_SQRT_2PI = 0.5 * math.log(2 * math.pi)
-C_LO = np.array([c[1] for c in COORDS])
-C_HI = np.array([c[2] for c in COORDS])
-NF = 15                                    # network inputs: 6 coords + omega + 8 geometry
+C_LO = np.array([c[1] for c in G.COORDS])
+C_HI = np.array([c[2] for c in G.COORDS])
+NF = 17                                    # network inputs: 6 coords + omega + 8 geometry + 2 of the cell Maxwellian
 
 
 @njit(cache=True)
@@ -75,7 +78,7 @@ def _vx2_mean(a, b, m, T):
 
 @njit(cache=True)
 def _fill(k, gx, gy, w, ga, gbb, gm_, gT_, lb, lc, i, omega, om_lo, om_hi, c_lo, c_hi, margin,
-          delta, uc, Tc, cell, gb_, gc_, w_, X0_, s_, Lb_, Lc_, Lt_, kn_, X_, Z_, ood_, base_, e, gm, gT):
+          uc, Tc, cell, gb_, gc_, w_, X0_, s_, Lb_, Lc_, Lt_, kn_, X_, Z_, ood_, base_, e, gm, gT):
     """Row k of the pair arrays for the pair (gx, gy) of the group set (ga, gbb, gm_, gT_), weight w,
     exact pair losses (lb, lc). e, gm, gT: scratch."""
     p = 1.0 - omega
@@ -137,9 +140,8 @@ def _fill(k, gx, gy, w, ga, gbb, gm_, gT_, lb, lc, i, omega, om_lo, om_hi, c_lo,
         X_[k, 7 + q] = e[q] / 10.0
     X_[k, 11] = gm[0] / 10.0; X_[k, 12] = gm[1] / 10.0
     X_[k, 13] = math.sqrt(gT[0]); X_[k, 14] = math.sqrt(gT[1])
-    if delta:                                        # slab_delta.m_context: the cell Maxwellian in the pair frame
-        X_[k, 15] = (uc - X0) / s / 3.0
-        X_[k, 16] = math.log(Tc / (s * s))
+    X_[k, 15] = (uc - X0) / s / 3.0                  # slab_delta.m_context: the cell Maxwellian in the pair frame
+    X_[k, 16] = math.log(Tc / (s * s))
     # ---- pair-frame total loss: physical = s^2p [L0, X0 L0 + s L1, X0^2 L0 + 2 X0 s L1 + s^2 L2]
     sc = s ** (2 * p)
     t0 = (lb[0] + lc[0]) / sc
@@ -153,25 +155,21 @@ def _fill(k, gx, gy, w, ga, gbb, gm_, gT_, lb, lc, i, omega, om_lo, om_hi, c_lo,
 
 @njit(cache=True)
 def _prepare(U, lam, ok, bounds, rho_floor, pair_thr, omega, om_lo, om_hi, c_lo, c_hi,
-             glx, glw, tab, margin, delta, use_mt, mt_t, mt_c, mt_xlim):
-    """Pair arrays of every cell. Plain: the f pairs of the colliders, weight
-    n_b n_c (1/2 on the diagonal). delta (slab_delta, option 1): also the pairs
-    of the cell Maxwellian M on the same slab edges (outer slabs open to +-40
-    sigma), weight -m_b m_c; such a row adds +m_b m_c L_M - m_b m_c gain_M, so
-    the sum over rows is L(M) + sum f terms - sum M terms. A pair index is kept
-    for BOTH terms when either weight passes pair_thr of its cell total (the
-    slab_delta training rule), so the bracket is exactly zero at f = M.
-    use_mt: the M pairs' losses come from the slab_mtable interpolation table
-    instead of the Gauss rule (f = M is then zero to the table's ~1e-6)."""
+             glx, glw, tab, margin, mt_t, mt_c, mt_xlim):
+    """Pair arrays of every cell: the f pairs of the colliders, weight n_b n_c
+    (1/2 on the diagonal), and the pairs of the cell Maxwellian M on the same slab
+    edges (outer slabs open to +-40 sigma), weight -m_b m_c; such a row adds
+    +m_b m_c L_M - m_b m_c gain_M. A pair index is kept for BOTH terms when either
+    weight passes pair_thr of its cell total (the training rule), so the sum is
+    zero at f = M (to the loss table's ~1e-6)."""
     nc, Gn = U.shape[0], U.shape[1]
-    nf = NF + 2 if delta else NF
-    npmax = nc * Gn * (Gn + 1) // 2 * (2 if delta else 1)
+    npmax = nc * Gn * (Gn + 1)
     cell = np.empty(npmax, np.int64); gb_ = np.empty(npmax, np.int64); gc_ = np.empty(npmax, np.int64)
     w_ = np.empty(npmax); X0_ = np.empty(npmax); s_ = np.empty(npmax)
     Lb_ = np.empty((npmax, 3)); Lc_ = np.empty((npmax, 3))
     Lt_ = np.empty((npmax, 3))                       # pair-frame total loss (tilt target)
     kn_ = np.empty((npmax, 6))                       # knots
-    X_ = np.empty((npmax, nf)); Z_ = np.empty((npmax, 6))
+    X_ = np.empty((npmax, NF)); Z_ = np.empty((npmax, 6))
     ood_ = np.zeros(npmax, np.bool_); base_ = np.empty(npmax)
     isM_ = np.zeros(npmax, np.bool_)
     # per cell, indexed by the GLOBAL slab: f groups (nn = 0 for non-colliders) and M groups
@@ -198,10 +196,9 @@ def _prepare(U, lam, ok, bounds, rho_floor, pair_thr, omega, om_lo, om_hi, c_lo,
                 nn[g] = U[i, g, 0]
                 P[g] = _params_nb(am[g], bm[g], mm[g], Tm[g])
                 nk += 1
-                if delta:
-                    N += nn[g]
-                    Px += nn[g] * _vx_mean(am[g], bm[g], mm[g], Tm[g])
-                    E += nn[g] * (_vx2_mean(am[g], bm[g], mm[g], Tm[g]) + 2.0 * Tm[g])
+                N += nn[g]
+                Px += nn[g] * _vx_mean(am[g], bm[g], mm[g], Tm[g])
+                E += nn[g] * (_vx2_mean(am[g], bm[g], mm[g], Tm[g]) + 2.0 * Tm[g])
         n_coll += nk
         if nk == 0:
             continue
@@ -209,16 +206,13 @@ def _prepare(U, lam, ok, bounds, rho_floor, pair_thr, omega, om_lo, om_hi, c_lo,
         for x in range(Gn):
             for y in range(x, Gn):
                 wsf += nn[x] * nn[y] * (0.5 if x == y else 1.0)
-        # ---- the cell Maxwellian on the same slab edges (slab_eq_sub.eq_slabs, from the fitted colliders)
-        haveM = False
-        uc = 0.0; Tc = 1.0
+        # ---- the cell Maxwellian on the same slab edges (slab_delta.eq_slabs, from the fitted colliders)
         wsm = 0.0
-        if delta:
-            uc = Px / N
-            Tc = (E / N - uc * uc) / 3.0
-            haveM = Tc > 0.0 and math.isfinite(Tc)
-            if not haveM:
-                n_noM += 1
+        uc = Px / N
+        Tc = (E / N - uc * uc) / 3.0
+        haveM = Tc > 0.0 and math.isfinite(Tc)
+        if not haveM:
+            n_noM += 1
         if haveM:
             sc_ = math.sqrt(Tc)
             for g in range(Gn):
@@ -243,15 +237,15 @@ def _prepare(U, lam, ok, bounds, rho_floor, pair_thr, omega, om_lo, om_hi, c_lo,
                 if wf > 0.0:
                     lb, lc = _loss_core_1d(P[x], P[y], omega, glx, glw, tab)
                     _fill(k, x, y, wf, am, bm, mm, Tm, lb, lc, i, omega, om_lo, om_hi, c_lo, c_hi, margin,
-                          delta, uc, Tc, cell, gb_, gc_, w_, X0_, s_, Lb_, Lc_, Lt_, kn_, X_, Z_, ood_, base_, e, gm, gT)
+                          uc, Tc, cell, gb_, gc_, w_, X0_, s_, Lb_, Lc_, Lt_, kn_, X_, Z_, ood_, base_, e, gm, gT)
                     k += 1
                 if wm > 0.0:
-                    if use_mt and m_pair_loss(mt_t, mt_c, mt_xlim, p, PM[x], PM[y], uc, Tc, lbM, lcM, bx, by, res, box):
+                    if m_pair_loss(mt_t, mt_c, mt_xlim, p, PM[x], PM[y], uc, Tc, lbM, lcM, bx, by, res, box):
                         lb, lc = lbM.copy(), lcM.copy()
                     else:
                         lb, lc = _loss_core_1d(PM[x], PM[y], omega, glx, glw, tab)
                     _fill(k, x, y, -wm, aM, bM, mM, TM, lb, lc, i, omega, om_lo, om_hi, c_lo, c_hi, margin,
-                          delta, uc, Tc, cell, gb_, gc_, w_, X0_, s_, Lb_, Lc_, Lt_, kn_, X_, Z_, ood_, base_, e, gm, gT)
+                          uc, Tc, cell, gb_, gc_, w_, X0_, s_, Lb_, Lc_, Lt_, kn_, X_, Z_, ood_, base_, e, gm, gT)
                     isM_[k] = True
                     k += 1
     return (cell[:k], gb_[:k], gc_[:k], w_[:k], X0_[:k], s_[:k], Lb_[:k], Lc_[:k], Lt_[:k], kn_[:k],
@@ -260,7 +254,7 @@ def _prepare(U, lam, ok, bounds, rho_floor, pair_thr, omega, om_lo, om_hi, c_lo,
 
 @njit(cache=True)
 def _prepare_cond(U, lam, ok, bounds, sup, lamS, okS, rho_floor, pair_thr, omega, om_lo, om_hi, c_lo, c_hi,
-                  glx, glw, tab, margin, delta, use_mt, mt_t, mt_c, mt_xlim):
+                  glx, glw, tab, margin, mt_t, mt_c, mt_xlim):
     """Pair arrays on a per-cell CONDENSED partition.
 
     sup[i, g] is the super-group (contiguous run of fine slabs, labels 0..k-1
@@ -273,9 +267,9 @@ def _prepare_cond(U, lam, ok, bounds, sup, lamS, okS, rho_floor, pair_thr, omega
     stays exact per cell; _gains bins it into the fine receivers as usual.
     LF[k, g]: per-unit-weight loss of fine group g charged to row k.
 
-    delta (slab_delta nets): the cell Maxwellian M gets the same treatment --
+    The cell Maxwellian M gets the same treatment --
     fine M pairs on the fine slab edges (outer slabs open to +-40 sigma, losses
-    from the mtable when use_mt) charged to super pairs, and one M gain row per
+    from the loss table) charged to super pairs, and one M gain row per
     super pair on the super slab edges (outer open), weight -m_s m_t. Fine
     pairs are kept by _prepare's rule (either weight passes pair_thr) and a
     super row exists iff it holds fine loss, so at f = M the f and M rows match
@@ -285,13 +279,12 @@ def _prepare_cond(U, lam, ok, bounds, sup, lamS, okS, rho_floor, pair_thr, omega
     collide (their loss is dropped, which breaks conservation: the caller must
     avoid them)."""
     nc, Gn = U.shape[0], U.shape[1]
-    nf = NF + 2 if delta else NF
-    npmax = nc * Gn * (Gn + 1) // 2 * (2 if delta else 1)
+    npmax = nc * Gn * (Gn + 1)
     cell = np.empty(npmax, np.int64); gb_ = np.empty(npmax, np.int64); gc_ = np.empty(npmax, np.int64)
     w_ = np.empty(npmax); X0_ = np.empty(npmax); s_ = np.empty(npmax)
     Lb_ = np.empty((npmax, 3)); Lc_ = np.empty((npmax, 3))
     Lt_ = np.empty((npmax, 3)); kn_ = np.empty((npmax, 6))
-    X_ = np.empty((npmax, nf)); Z_ = np.empty((npmax, 6))
+    X_ = np.empty((npmax, NF)); Z_ = np.empty((npmax, 6))
     ood_ = np.zeros(npmax, np.bool_); base_ = np.empty(npmax)
     isM_ = np.zeros(npmax, np.bool_)
     LF = np.zeros((npmax, Gn, 3))
@@ -325,10 +318,9 @@ def _prepare_cond(U, lam, ok, bounds, sup, lamS, okS, rho_floor, pair_thr, omega
                 P[g] = _params_nb(am[g], bm[g], mm[g], Tm[g])
                 nn[g] = U[i, g, 0]
                 nk += 1
-                if delta:
-                    N += nn[g]
-                    Px += nn[g] * _vx_mean(am[g], bm[g], mm[g], Tm[g])
-                    E += nn[g] * (_vx2_mean(am[g], bm[g], mm[g], Tm[g]) + 2.0 * Tm[g])
+                N += nn[g]
+                Px += nn[g] * _vx_mean(am[g], bm[g], mm[g], Tm[g])
+                E += nn[g] * (_vx2_mean(am[g], bm[g], mm[g], Tm[g]) + 2.0 * Tm[g])
         n_coll += nk
         if nk == 0:
             continue
@@ -352,15 +344,12 @@ def _prepare_cond(U, lam, ok, bounds, sup, lamS, okS, rho_floor, pair_thr, omega
                     for q in range(3):
                         Lacc[s, t, g, q] = 0.0; LaccM[s, t, g, q] = 0.0
         # ---- the cell Maxwellian on the fine and the super slab edges
-        haveM = False
-        uc = 0.0; Tc = 1.0
         wsm = 0.0
-        if delta:
-            uc = Px / N
-            Tc = (E / N - uc * uc) / 3.0
-            haveM = Tc > 0.0 and math.isfinite(Tc)
-            if not haveM:
-                n_noM += 1
+        uc = Px / N
+        Tc = (E / N - uc * uc) / 3.0
+        haveM = Tc > 0.0 and math.isfinite(Tc)
+        if not haveM:
+            n_noM += 1
         if haveM:
             sc_ = math.sqrt(Tc)
             for g in range(Gn):
@@ -412,7 +401,7 @@ def _prepare_cond(U, lam, ok, bounds, sup, lamS, okS, rho_floor, pair_thr, omega
                         Lacc[s, t, y, q] += wf * lc[q]
                     has[s, t] = True
                 if wm > 0.0:
-                    if use_mt and m_pair_loss(mt_t, mt_c, mt_xlim, p, PM[x], PM[y], uc, Tc, lbM, lcM, bx, by, res, box):
+                    if m_pair_loss(mt_t, mt_c, mt_xlim, p, PM[x], PM[y], uc, Tc, lbM, lcM, bx, by, res, box):
                         lb, lc = lbM.copy(), lcM.copy()
                     else:
                         lb, lc = _loss_core_1d(PM[x], PM[y], omega, glx, glw, tab)
@@ -433,7 +422,7 @@ def _prepare_cond(U, lam, ok, bounds, sup, lamS, okS, rho_floor, pair_thr, omega
                                 ltot[q] += Lacc[s, t, g, q]
                             ltot[q] /= wS
                         _fill(k, s, t, wS, aS, bS, mS, TS, ltot.copy(), zero3, i, omega, om_lo, om_hi, c_lo, c_hi,
-                              margin, delta, uc, Tc, cell, gb_, gc_, w_, X0_, s_, Lb_, Lc_, Lt_, kn_, X_, Z_, ood_,
+                              margin, uc, Tc, cell, gb_, gc_, w_, X0_, s_, Lb_, Lc_, Lt_, kn_, X_, Z_, ood_,
                               base_, e, gm, gT)
                         for g in range(Gn):
                             for q in range(3):
@@ -449,7 +438,7 @@ def _prepare_cond(U, lam, ok, bounds, sup, lamS, okS, rho_floor, pair_thr, omega
                             ltot[q] += LaccM[s, t, g, q]
                         ltot[q] /= wSM
                     _fill(k, s, t, -wSM, aSM, bSM, mSM, TSM, ltot.copy(), zero3, i, omega, om_lo, om_hi, c_lo, c_hi,
-                          margin, delta, uc, Tc, cell, gb_, gc_, w_, X0_, s_, Lb_, Lc_, Lt_, kn_, X_, Z_, ood_,
+                          margin, uc, Tc, cell, gb_, gc_, w_, X0_, s_, Lb_, Lc_, Lt_, kn_, X_, Z_, ood_,
                           base_, e, gm, gT)
                     for g in range(Gn):
                         for q in range(3):
@@ -467,7 +456,7 @@ def _cheb(c, t):
 
 @njit(cache=True)
 def _gains(nodes, kn, X0s, ss, Lt, cell, gbs, gcs, ws, Lbs, Lcs, cuts_phys, omega, sigma_hat,
-           vinv, glx, glw, lev_r, out, iters, series, guard, tail_cut, bad, LF):
+           vinv, glx, glw, lev_r, out, iters, tail_cut, bad, LF):
     """Accumulate sigma_hat * w * (gain - loss) of every pair into out (nc, G, 5).
     LF (n, G, 3), if it has rows: fine-resolved losses of condensed rows, used
     in place of (Lbs at gbs, Lcs at gcs)."""
@@ -549,55 +538,54 @@ def _gains(nodes, kn, X0s, ss, Lt, cell, gbs, gcs, ws, Lbs, Lcs, cuts_phys, omeg
         if not (L0 > 0.0):
             bad[k] = True
             continue
-        if series:
-            # e^(be u) = sum_j (be u)^j / j!: power moments once, then a scalar
-            # Newton on be (al eliminated exactly: e^al = L0 / S0(be)).
-            umax = 0.0
+        # e^(be u) = sum_j (be u)^j / j!: power moments once, then a scalar
+        # Newton on be (al eliminated exactly: e^al = L0 / S0(be)).
+        umax = 0.0
+        for j in range(NJ + 3):
+            M[j] = 0.0
+        for i in range(n):
+            pw = d0[i] * wq[i]
+            if abs(uu[i]) > umax:
+                umax = abs(uu[i])
             for j in range(NJ + 3):
-                M[j] = 0.0
-            for i in range(n):
-                pw = d0[i] * wq[i]
-                if abs(uu[i]) > umax:
-                    umax = abs(uu[i])
-                for j in range(NJ + 3):
-                    M[j] += pw
-                    pw *= uu[i]
-            target = L1 / L0
-            ok_s = True
-            for it in range(30):
-                S0 = 0.0; S1 = 0.0; S2 = 0.0
-                cj = 1.0
-                for j in range(NJ + 1):
-                    S0 += cj * M[j]; S1 += cj * M[j + 1]; S2 += cj * M[j + 2]
-                    cj *= be / (j + 1)
-                if not (S0 * S0 > 0.0):            # S0 ~ 1e-170 on light tail pairs: S0^2 underflows
-                    ok_s = False
-                    break
-                fv = S1 / S0 - target
-                dfv = (S2 * S0 - S1 * S1) / (S0 * S0)
-                if dfv == 0.0:
-                    ok_s = False
-                    break
-                st1 = fv / dfv
-                be -= st1
-                if abs(be) * umax > guard:
-                    ok_s = False
-                    break
-                if abs(st1) < 1e-14:
-                    break
-            if ok_s:
-                S0 = 0.0
-                cj = 1.0
-                for j in range(NJ + 1):
-                    S0 += cj * M[j]
-                    cj *= be / (j + 1)
-            if ok_s and S0 > 0.0:
-                al = math.log(L0 / S0)
-                iters[k] = it + 1
-                done = True
-            else:
-                al = 0.0; be = 0.0
-                iters[k] = -1
+                M[j] += pw
+                pw *= uu[i]
+        target = L1 / L0
+        ok_s = True
+        for it in range(30):
+            S0 = 0.0; S1 = 0.0; S2 = 0.0
+            cj = 1.0
+            for j in range(NJ + 1):
+                S0 += cj * M[j]; S1 += cj * M[j + 1]; S2 += cj * M[j + 2]
+                cj *= be / (j + 1)
+            if not (S0 * S0 > 0.0):            # S0 ~ 1e-170 on light tail pairs: S0^2 underflows
+                ok_s = False
+                break
+            fv = S1 / S0 - target
+            dfv = (S2 * S0 - S1 * S1) / (S0 * S0)
+            if dfv == 0.0:
+                ok_s = False
+                break
+            st1 = fv / dfv
+            be -= st1
+            if abs(be) * umax > SERIES_MAX:
+                ok_s = False
+                break
+            if abs(st1) < 1e-14:
+                break
+        if ok_s:
+            S0 = 0.0
+            cj = 1.0
+            for j in range(NJ + 1):
+                S0 += cj * M[j]
+                cj *= be / (j + 1)
+        if ok_s and S0 > 0.0:
+            al = math.log(L0 / S0)
+            iters[k] = it + 1
+            done = True
+        else:
+            al = 0.0; be = 0.0
+            iters[k] = -1
         for it in range(30 if not done else 0):
             m0 = 0.0; m1 = 0.0; m2 = 0.0
             for i in range(n):
@@ -647,35 +635,19 @@ def _gains(nodes, kn, X0s, ss, Lt, cell, gbs, gcs, ws, Lbs, Lcs, cuts_phys, omeg
 
 
 class FastRates:
-    """k1_c for all cells in one call. net: a GainNet, or None for exact labels.
-    A slab_delta net (17 inputs) runs the equilibrium-exact Delta form: f pairs
-    plus the cell Maxwellian's pairs at negative weight (see _prepare)."""
+    """Collision rates (nc, G, 5) of all cells in one call. bounds: vx slabs that
+    span all of vy, vz; omega in slab_gain_nn.OMEGA_RANGE."""
 
-    def __init__(self, net, omega, sigma_hat, bounds, rho_floor, pair_thr=1e-14, dtype=np.float64,
-                 series=False, guard=0.5, tail_cut=0.0, loss_n=8, ood_share=1e-8, mtable=False):
-        self.series, self.guard, self.tail_cut = bool(series), float(guard), float(tail_cut)
-        self.net, self.omega, self.sigma_hat = net, float(omega), float(sigma_hat)
+    def __init__(self, omega, sigma_hat, bounds, rho_floor):
+        self.net = G.GainNet(os.path.join(G.RES, f'gain_nn_{MODEL}.npz'), np.float32)
+        self.omega, self.sigma_hat, self.rho_floor = float(omega), float(sigma_hat), float(rho_floor)
         self.bounds = np.ascontiguousarray(bounds, float)
         self.cuts = np.ascontiguousarray(self.bounds[:-1, 1])
-        self.rho_floor, self.pair_thr = float(rho_floor), float(pair_thr)
-        self.glx, self.glw = _rules(int(loss_n), 1)[:2]
+        self.glx, self.glw = _rules(LOSS_N, 1)[:2]
         self.tab = _j_table(1.0 - self.omega)
+        self.mt = MTable(self.omega)
         self.timers = dict(prepare=0.0, net=0.0, gains=0.0, ood=0.0)
         self.stats = dict(pairs=0, ood=0, colliders=0, groups=0, bad=0, bad_exact=0, pairs_M=0, no_M=0, ood_exact=0)
-        # a slab_delta net takes the 15 s192 inputs + the 2 M-context inputs
-        self.delta = net is not None and net.Ws[0].shape[1] == NF + 2
-        self.ood_share = float(ood_share)
-        # Delta only: the M pairs' losses from the 2-D Maxwellian table (slab_mtable)
-        self.use_mt = bool(mtable) and self.delta
-        mt = MTable(self.omega) if self.use_mt else None
-        self.mt_t = mt.t if mt else np.zeros(8)
-        self.mt_c = mt.c if mt else np.zeros((6, 4, 4))
-        self.mt_xlim = mt.xlim if mt else 0.0
-        if net is not None and dtype != np.float64:
-            _cast(net, dtype)
-        box = getattr(net, 'box', None) if net is not None else None
-        self.c_lo, self.c_hi = (np.ascontiguousarray(box[0], float), np.ascontiguousarray(box[1], float)) \
-            if box is not None else (C_LO, C_HI)
 
     def __call__(self, U, lam, ok, cond=None):
         """cond: None, or (sup, lamS, okS) from slab_condense.Condenser -- the gain
@@ -683,46 +655,35 @@ class FastRates:
         t0 = time.perf_counter()
         if cond is None:
             (cell, gb, gc, w, X0, s, Lb, Lc, Lt, kn, X, Z, ood, base, isM, n_coll, n_noM) = _prepare(
-                U, lam, ok, self.bounds, self.rho_floor, self.pair_thr, self.omega,
-                G.OMEGA_RANGE[0], G.OMEGA_RANGE[1], self.c_lo, self.c_hi, self.glx, self.glw, self.tab, 0.02,
-                self.delta, self.use_mt, self.mt_t, self.mt_c, self.mt_xlim)
+                U, lam, ok, self.bounds, self.rho_floor, PAIR_THR, self.omega,
+                G.OMEGA_RANGE[0], G.OMEGA_RANGE[1], C_LO, C_HI, self.glx, self.glw, self.tab, 0.02,
+                self.mt.t, self.mt.c, self.mt.xlim)
             LF = np.zeros((0, U.shape[1], 3))
         else:
             sup, lamS, okS = cond
             (cell, gb, gc, w, X0, s, Lb, Lc, Lt, kn, X, Z, ood, base, isM, LF, n_coll, n_noM, nbad) = _prepare_cond(
-                U, lam, ok, self.bounds, sup, lamS, okS, self.rho_floor, self.pair_thr, self.omega,
-                G.OMEGA_RANGE[0], G.OMEGA_RANGE[1], self.c_lo, self.c_hi, self.glx, self.glw, self.tab, 0.02,
-                self.delta, self.use_mt, self.mt_t, self.mt_c, self.mt_xlim)
+                U, lam, ok, self.bounds, sup, lamS, okS, self.rho_floor, PAIR_THR, self.omega,
+                G.OMEGA_RANGE[0], G.OMEGA_RANGE[1], C_LO, C_HI, self.glx, self.glw, self.tab, 0.02,
+                self.mt.t, self.mt.c, self.mt.xlim)
             if nbad:
                 raise RuntimeError(f'{nbad} condensed pairs held fine loss without colliding super-groups')
         t1 = time.perf_counter()
-        ood_x = ood[:0]
-        if self.net is None:
-            nodes = G.exact_nodes(Z, np.full(len(Z), self.omega))
-            t2 = t3 = time.perf_counter()
-        else:
-            Y = self.net(X.astype(self.net.Ws[0].dtype, copy=False))
-            nodes = np.asarray(Y, np.float64)
-            nodes[:, :G.NN_] += base[:, None]
-            t2 = time.perf_counter()
-            if self.delta and ood.any():
-                # Delta: the open outer slabs of M put light M pairs just outside the input box
-                # (asinh(alpha) ~ -2.9 vs -2.78) at <~1e-9 of the cell's pair weight; the network
-                # extrapolates those (as slab_delta.delta_rates does) and only heavier OOD rows
-                # take exact labels. The rule sees only (z, |w|), so f = M stays exactly zero.
-                tot = np.bincount(cell, np.abs(w), U.shape[0])
-                ood_x = ood & (np.abs(w) > self.ood_share * tot[cell])
-            else:
-                ood_x = ood
-            if ood_x.any():
-                nodes[ood_x] = G.exact_nodes(Z[ood_x], np.full(int(ood_x.sum()), self.omega))
-            t3 = time.perf_counter()
+        nodes = np.asarray(self.net(X.astype(np.float32, copy=False)), np.float64)
+        nodes[:, :G.NN_] += base[:, None]
+        t2 = time.perf_counter()
+        # The open outer slabs of M put light M pairs just outside the input box at <~1e-9 of
+        # the cell's pair weight; the network extrapolates those and only heavier ones take
+        # exact labels. The rule sees only (z, |w|), so f = M stays exactly zero.
+        tot = np.bincount(cell, np.abs(w), U.shape[0])
+        ood_x = ood & (np.abs(w) > OOD_SHARE * tot[cell])
+        if ood_x.any():
+            nodes[ood_x] = G.exact_nodes(Z[ood_x], np.full(int(ood_x.sum()), self.omega))
+        t3 = time.perf_counter()
         out = np.zeros(U.shape)
         self.iters = np.zeros(len(cell), np.int64)
         bad = np.zeros(len(cell), np.bool_)
         _gains(np.ascontiguousarray(nodes), kn, X0, s, Lt, cell, gb, gc, w, Lb, Lc, self.cuts, self.omega,
-               self.sigma_hat, G.VINV, G.GLX, G.GLW, G.LEV_R, out, self.iters, self.series, self.guard,
-               self.tail_cut, bad, LF)
+               self.sigma_hat, G.VINV, G.GLX, G.GLW, G.LEV_R, out, self.iters, TAIL_CUT, bad, LF)
         if bad.any():
             # gamma <= 0 or a non-finite tilt: neither gain nor loss was added; redo with exact labels
             ib = np.where(bad)[0]
@@ -730,8 +691,7 @@ class FastRates:
             nb = np.ascontiguousarray(G.exact_nodes(Z[ib], np.full(ib.size, self.omega)))
             bad2 = np.zeros(ib.size, np.bool_)
             _gains(nb, kn[ib], X0[ib], s[ib], Lt[ib], cell[ib], gb[ib], gc[ib], w[ib], Lb[ib], Lc[ib], self.cuts,
-                   self.omega, self.sigma_hat, G.VINV, G.GLX, G.GLW, G.LEV_R, out, np.zeros(ib.size, np.int64),
-                   self.series, self.guard, 0.0, bad2, np.ascontiguousarray(LF[ib]) if LF.shape[0] else LF)
+                   self.omega, self.sigma_hat, G.VINV, G.GLX, G.GLW, G.LEV_R, out, np.zeros(ib.size, np.int64), 0.0, bad2, np.ascontiguousarray(LF[ib]) if LF.shape[0] else LF)
             self.stats['bad_exact'] += int(bad2.sum())
         t4 = time.perf_counter()
         tm = self.timers
@@ -741,11 +701,3 @@ class FastRates:
         st['pairs_M'] += int(isM.sum()); st['no_M'] += int(n_noM); st['ood_exact'] += int(ood_x.sum())
         st['groups'] += U.shape[0] * U.shape[1]
         return out
-
-
-def _cast(net, dtype):
-    net.Ws = [W.astype(dtype) for W in net.Ws]
-    net.bs = [b.astype(dtype) for b in net.bs]
-    net.y_mu = net.y_mu.astype(dtype); net.y_sd = net.y_sd.astype(dtype)
-    if net.base is not None:
-        _cast(net.base, dtype)

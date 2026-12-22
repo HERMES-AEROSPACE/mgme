@@ -53,7 +53,7 @@ disjoint boxes ~1e-9 (spectral); overlapping boxes ~1e-7, limited by the
 (vx - wx, rho) -> 0 corner of g, where convergence is algebraic (~N^-4.5).
 Checked against Bobylev at omega = 1 (to 1e-8, limited by the oracle's
 frequency cutoff) and brute-force MC at omega = 0.5-0.81
-(check_slab_labels.py, tests/test_slab_labels.py). Cost ~0.1-0.3 s per
+(tests/test_slab_labels.py). Cost ~0.1-0.3 s per
 pair per ~50 query points on one core.
 """
 import math

@@ -246,15 +246,15 @@ def test_extruded_shock_stays_uniform_in_y_and_conserves(monkeypatch):
 
 def test_extruded_shock_matches_slab_shock(monkeypatch, tmp_path):
     """Ny = 1, no vy cut, slab-network collisions, upwind: the 2-D driver is
-    the 1-D slab_shock --fast --flux upwind, cell for cell (to the fit
+    the 1-D slab_shock with the upwind flux, cell for cell (to the fit
     tolerance: the 1-D BC cells are fitted each step, the 2-D reservoir
-    flux is exact)."""
+    flux is exact, and the network runs in single precision: 1e-8 in double)."""
     from src.collision_table import slab_shock
     from src.drivers.boltzmann_2d import shock_config
     _small_shock(monkeypatch)
     steps = 100
     d1 = str(tmp_path / 'one')
-    slab_shock.run('s192', slab_shock.CUTS_7G, d1, t_end=1e9, max_steps=steps, fast=True, flux='upwind')
+    slab_shock.run(slab_shock.CUTS_7G, d1, t_end=1e9, max_steps=steps, flux='upwind', quiet=False)
     c = shock_config(None, slab_shock.CUTS_7G)
     c['SIMULATION_PARAMS'].update(collisions='slab', t_end=1e9, output_every=50)
     r = run(c, verbose=False, max_steps=steps)
@@ -262,7 +262,7 @@ def test_extruded_shock_matches_slab_shock(monkeypatch, tmp_path):
     U2 = r['U'][:, 0]
     keep = [0, 1, 4]                                     # py, pz are 0 in both by symmetry
     err = np.abs(U1 - U2)[..., keep].max(axis=(0, 1)) / np.abs(U1[..., keep]).max(axis=(0, 1))
-    assert err.max() < 1e-8, err
+    assert err.max() < 1e-6, err
     assert np.abs(U2[..., 2:4]).max() < 1e-12
     assert np.abs(U1 - np.load(f'{d1}/U0.npy')[1:-1]).max() > 1e-2
 

@@ -58,7 +58,7 @@ PARTITION = {
 }
 
 SIMULATION_PARAMS = {
-    'collisions': 'mc',   # 'mc' (collide()) or 'off' (free-molecular)
+    'collisions': 'mc',   # 'mc' (collide()), 'slab' (network; Fourier only) or 'off' (free-molecular)
     'n_coll': 10000,
     'n_fine': 30,         # per-axis sample nodes per group (collide()'s partners)
     'n_sigma': 4.0,       # sample window, group thermal speeds

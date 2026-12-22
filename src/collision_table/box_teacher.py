@@ -1,7 +1,7 @@
-"""Train and score a Delta box-pair gain network on delta_data.py shards.
+"""Train and score a Delta box-pair gain network on box_teacher_data.py shards.
 
-Model: two low-rank exp-cubic densities (box_lowrank), one network each,
-inputs = the 13 pair features (box_net.features, clipped to +-12):
+Model: two low-rank exp-cubic densities (box_density), one network each,
+inputs = the 13 pair features (box_density.features, clipped to +-12):
   gain density d0   R = R_H terms, binned likelihood on H (160 x 160)
   vz'^2 density dz  R = R_Z terms, binned likelihood on Hz (80 x 80)
 f and M pairs are trained alike (the Delta bracket is formed at run time);
@@ -17,8 +17,9 @@ each divided by the couple's f loss w_f L_f, max over receivers, binned by eps.
 Labels are 2e6-sample histograms drawn with common random numbers for f and M,
 so the label noise of the Delta target shrinks with eps as well.
 
-    python train_delta.py train TAG [kw]   e.g. train pilot "epochs=40,width=512,threads=32"
-    python train_delta.py score TAG
+    python -m src.collision_table.box_teacher train TAG [kw]   e.g. train pilot "epochs=40,width=512,threads=32"
+    python -m src.collision_table.box_teacher score TAG
+    python -m src.collision_table.box_delta export TAG         .pt -> the .npz the solver reads
 """
 import math
 import sys
@@ -26,14 +27,12 @@ import time
 from pathlib import Path as _P
 
 HERE = _P(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parents[2]))
-RES = HERE.parent / 'results'
+RES = HERE / 'results'
 DATA = RES / 'box_delta_data'
 
 import numpy as np
 
-from src.collision_table import box_lowrank as LR
-from src.collision_table import box_net as BN
+from . import box_density as BD
 
 XCLIP = 12.0
 
@@ -56,11 +55,11 @@ def load_split(split, with_eval=False):
 
 
 def _aug2(X, H, Hz, PX, PY, gen):
-    """box_net._augment applied with the same random draws to H and Hz."""
+    """box_density._augment applied with the same random draws to H and Hz."""
     st = gen.get_state()
-    X1, H1, PX1, PY1 = BN._augment(X, H, PX, PY, gen)
+    X1, H1, PX1, PY1 = BD._augment(X, H, PX, PY, gen)
     gen.set_state(st)
-    _, Hz1, _, _ = BN._augment(X, Hz, PX, PY, gen)
+    _, Hz1, _, _ = BD._augment(X, Hz, PX, PY, gen)
     return X1, H1, Hz1, PX1, PY1
 
 
@@ -75,19 +74,19 @@ def train(tag, epochs=40, width=512, depth=4, R_H=8, R_Z=4, batch=32, lr=1e-3, w
     T = {k: torch.tensor(v[:n]) for k, v in tr.items()}
     V = {k: torch.tensor(v) for k, v in va.items()}
     xmu = torch.zeros(13); xsd = torch.ones(13) * 1.5; xsd[12] = 2.0
-    netH = LR.make_net(R_H, width, depth); netZ = LR.make_net(R_Z, width, depth)
+    netH = BD.make_net(R_H, width, depth); netZ = BD.make_net(R_Z, width, depth)
     params = list(netH.parameters()) + list(netZ.parameters())
     opt = torch.optim.AdamW(params, lr=lr, weight_decay=wd)
     steps = epochs * math.ceil(n / batch)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=steps, pct_start=0.05)
-    LsH, wsH = LR.subcell_consts(8); LsZ, wsZ = LR.subcell_consts(4)
+    LsH, wsH = BD.subcell_consts(8); LsZ, wsZ = BD.subcell_consts(4)
 
     def nll(net, R, Ls, ws, nsub, xb, hb, pxb, pyb):
-        la, tx, ty = LR.params_of(net, xb, pxb, pyb, xmu, xsd, R)
-        lx = LR.log_cell_integrals(tx, pxb, Ls, ws, nsub); ly = LR.log_cell_integrals(ty, pyb, Ls, ws, nsub)
+        la, tx, ty = BD.params_of(net, xb, pxb, pyb, xmu, xsd, R)
+        lx = BD.log_cell_integrals(tx, pxb, Ls, ws, nsub); ly = BD.log_cell_integrals(ty, pyb, Ls, ws, nsub)
         lx = lx - torch.logsumexp(lx, 2, keepdim=True); ly = ly - torch.logsumexp(ly, 2, keepdim=True)
         la = la - torch.logsumexp(la, 1, keepdim=True)
-        return LR.binned_nll(LR.mixture_logq(la, lx, ly), hb)
+        return BD.binned_nll(BD.mixture_logq(la, lx, ly), hb)
 
     def loss_of(xb, hb, hzb, pxb, pyb):
         a = nll(netH, R_H, LsH, wsH, 8, xb, hb, pxb, pyb)
@@ -160,8 +159,8 @@ def train(tag, epochs=40, width=512, depth=4, R_H=8, R_Z=4, batch=32, lr=1e-3, w
 def _load(tag):
     import torch
     c = torch.load(RES / f'box_delta_{tag}.pt', weights_only=False)
-    nH = LR.make_net(c['R_H'], c['width'], c['depth']); nH.load_state_dict(c['stateH']); nH.eval()
-    nZ = LR.make_net(c['R_Z'], c['width'], c['depth']); nZ.load_state_dict(c['stateZ']); nZ.eval()
+    nH = BD.make_net(c['R_H'], c['width'], c['depth']); nH.load_state_dict(c['stateH']); nH.eval()
+    nZ = BD.make_net(c['R_Z'], c['width'], c['depth']); nZ.load_state_dict(c['stateZ']); nZ.eval()
     return nH, nZ, c
 
 
@@ -169,7 +168,6 @@ def interval_moments(theta, pe, edges, q=12):
     """Integrals of x^k exp(theta . L(x)), k = 0, 1, 2, over consecutive intervals
     [edges[i], edges[i+1]] (clipped to the layout), each divided by the full-layout
     k = 0 integral. theta (R, 80) -> (R, K, 3)."""
-    from src.collision_table import box_mle as M
     br = np.unique(np.concatenate([pe, np.clip(edges, pe[0], pe[-1])]))
     lo, hi = br[:-1], br[1:]
     keep = hi > lo
@@ -178,8 +176,8 @@ def interval_moments(theta, pe, edges, q=12):
     mid, half = 0.5 * (lo + hi), 0.5 * (hi - lo)
     xs = (mid[:, None] + half[:, None] * gx[None, :]).ravel()
     wq = (half[:, None] * gw[None, :]).ravel()
-    pan, tloc = LR._panel_local(pe, xs)
-    L = M._lagrange(tloc)
+    pan, tloc = BD._panel_local(pe, xs)
+    L = BD._lagrange(tloc)
     idx = pan[:, None] * 4 + np.arange(4)[None, :]
     F = np.einsum('pk,rpk->rp', L, theta[:, idx])
     F = np.exp(F - F.max(1, keepdims=True)) * wq
@@ -198,8 +196,8 @@ def receiver_moments(nH, nZ, c, X, PX, PY, xr, yr):
     import torch
     Xt = torch.tensor(np.clip(X, -XCLIP, XCLIP)); Pt, Qt = torch.tensor(PX), torch.tensor(PY)
     with torch.no_grad():
-        par = [LR.params_of(nH, Xt, Pt, Qt, c['xmu'], c['xsd'], c['R_H']),
-               LR.params_of(nZ, Xt, Pt, Qt, c['xmu'], c['xsd'], c['R_Z'])]
+        par = [BD.params_of(nH, Xt, Pt, Qt, c['xmu'], c['xsd'], c['R_H']),
+               BD.params_of(nZ, Xt, Pt, Qt, c['xmu'], c['xsd'], c['R_Z'])]
     Kx, Ky = len(xr[0]) - 1, len(yr[0]) - 1
     out = np.zeros((X.shape[0], Kx, Ky, 5))
     for n_ in range(X.shape[0]):

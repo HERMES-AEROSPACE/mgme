@@ -4,7 +4,6 @@ from ..shock_helper import (ic_analytic, KT_central2, generate_regular_samples,
                             calc_flux_analytical)
 from ..physics.collide import collide
 from ..physics.maxent_batch import fit_cells_analytic, cell_diagnostics
-from ..physics.collide_surrogate import load_model, model_args, surrogate_rates
 from ..config_1d import (CONSTANTS, FREESTREAM_PARAMS, PHYS_SPACE,
                           VELOCITY_SPACE, SIMULATION_PARAMS, AMR, MASTER_GRID,
                           CONVERGENCE, THRESHOLDS)
@@ -43,7 +42,7 @@ def _print_timing(tim, n_jobs, numXj, skip=5):
     csum = sum(cs.values())
     # Diagnostics run after the block (one compiled call over all cells).
     ideal = (csum - cs['c_diag']) / max(1, min(n_jobs, numXj))
-    for lab, k in [('sample grids', 'c_fit'), ('collide() / surrogate', 'c_coll'),
+    for lab, k in [('sample grids', 'c_fit'), ('collide()', 'c_coll'),
                    ('calc_flux_analytical', 'c_flux'), ('Tx/stress/heat-flux diagnostics', 'c_diag')]:
         print(f'    {lab:38s}{1e3*cs[k]:10.1f}{100*cs[k]/csum:8.1f}% of cell time')
     print(f'    cell-time sum {1e3*csum:.1f} ms; ideal wall at {min(n_jobs, numXj)} workers '
@@ -344,39 +343,12 @@ def run_simulation():
     N_JOBS = int(os.environ.get('MGME_NJOBS', '32'))
     tim = []            # one dict per step
 
-    # Collision model: 'mc' (sample grids + collide()) or 'surrogate' (the
-    # pair-polynomial model of physics/collide_surrogate, trained for ONE fixed
-    # partition). MGME_COLLISION / MGME_SURROGATE override the config.
-    COLL_MODEL = os.environ.get('MGME_COLLISION', SIMULATION_PARAMS.get('collision_model', 'mc'))
     # Interface flux: 'kt' (Rusanov, global a_plus) or 'upwind' (per group,
     # needs the vx = 0 cut made above). MGME_FLUX overrides the config.
     # Upwind also turns on calc_flux_analytical's fallback flux for unfitted
     # groups (zero flux would trap their mass; see its docstring).
     FLUX = os.environ.get('MGME_FLUX', SIMULATION_PARAMS.get('flux', 'kt'))
     print(f'Interface flux: {FLUX}', flush=True)
-    SURROGATE = COLL_MODEL == 'surrogate'
-    n_clamp_total = 0
-    if SURROGATE:
-        sur_path = os.environ.get('MGME_SURROGATE', SIMULATION_PARAMS.get('surrogate_model'))
-        SM = load_model(sur_path)
-        if FIXED_CUTS is None:
-            raise ValueError('collision_model=surrogate needs a fixed partition '
-                             '(fixed_partition_cuts)')
-        if SM['bounds'].shape != bounds_list.shape or not np.allclose(SM['bounds'], bounds_list):
-            raise ValueError(f'surrogate {sur_path} was trained on another partition')
-        for key, val in [('omega', omega), ('alpha', alpha), ('sigma_hat', sigma_coeff_hat),
-                         ('n_fine', SIMULATION_PARAMS['n_fine']),
-                         ('n_sigma', SIMULATION_PARAMS['n_sigma'])]:
-            if not np.isclose(float(SM[key]), float(val)):
-                raise ValueError(f'surrogate {sur_path}: {key}={float(SM[key])} but run has {val}')
-        # Velocity domain (models trained before it was recorded carry none):
-        # post-collision velocities are clamped to it, so a mismatch silently
-        # starves the tail groups.
-        if 'dom' in SM and not np.allclose(SM['dom'], [CX_LB, CX_UB, CY_LB, CY_UB, CZ_LB, CZ_UB]):
-            raise ValueError(f"surrogate {sur_path}: velocity domain {SM['dom']} but run has "
-                             f'{[CX_LB, CX_UB, CY_LB, CY_UB, CZ_LB, CZ_UB]}')
-        SUR_ARGS = model_args(SM)
-        print(f'Collision model: surrogate {sur_path}', flush=True)
 
     for t in range(1, n_iters):
         if MAXSTEPS and t > MAXSTEPS:
@@ -466,27 +438,13 @@ def run_simulation():
             SIMULATION_PARAMS['n_sigma'])
         _P3b = time.perf_counter()
         cell_t = np.zeros(4)
-        if SURROGATE:
-            # 4'. Surrogate collision rates for every cell in one call; flux
-            #     from this step's fit. No sample grids are built.
-            _c0 = time.perf_counter()
-            k1_c, n_clamp = surrogate_rates(U, fit_ok, *SUR_ARGS)
-            n_clamp_total += n_clamp
-            _c1 = time.perf_counter()
-            for i in range(numXj):
-                F1[i] = calc_flux_analytical(lam_fit[i], bounds_list, num_groups, U[i], False,
-                                             FLUX == 'upwind')
-            lam_cache = lam_fit
-            cell_t[1:3] = (_c1 - _c0, time.perf_counter() - _c1)
-            step_dt = ()
-        else:
-          # 4. Per-cell parallel sample grids + collide + flux.
-          with parallel_backend('loky', inner_max_num_threads=1):
-            step_dt = Parallel(n_jobs=N_JOBS)(
-                delayed(step)(i, U[i], bounds_list, num_groups, CX_LB, CX_UB, CY_LB, CY_UB, CZ_LB, CZ_UB, \
-                            key_type, sigma_coeff_hat, omega, alpha, lam_fit[i], fit_ok[i])
-                for i in range(0, numXj)
-            )
+        # 4. Per-cell parallel sample grids + collide + flux.
+        with parallel_backend('loky', inner_max_num_threads=1):
+          step_dt = Parallel(n_jobs=N_JOBS)(
+              delayed(step)(i, U[i], bounds_list, num_groups, CX_LB, CX_UB, CY_LB, CY_UB, CZ_LB, CZ_UB, \
+                          key_type, sigma_coeff_hat, omega, alpha, lam_fit[i], fit_ok[i])
+              for i in range(0, numXj)
+          )
         _P4 = time.perf_counter()
 
         for i, coll, flux, lam_out, ct in step_dt:
@@ -528,8 +486,7 @@ def run_simulation():
             with open(f2, 'wb') as file:
                 np.save(file, Tx_hist)
             print(t * dt, t + 0, f'num_groups={num_groups}',
-                  f'(domain E={float(U[..., 4].sum()):.2f})'
-                  + (f' surrogate clamps={n_clamp_total}' if SURROGATE else ''), flush=True)
+                  f'(domain E={float(U[..., 4].sum()):.2f})', flush=True)
 
             f3 = os.path.join(outdir, 'tau{}.npy'.format(t + 0))
             with open(f3, 'wb') as file:

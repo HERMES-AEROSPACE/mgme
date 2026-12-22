@@ -4,8 +4,7 @@ The labels are the training targets for a universal collision surrogate, so
 these tests pin what makes them trustworthy: conservation, b<->c symmetry of
 the gain, spectral convergence of the quadrature, the closed-form omega = 1
 loss, and agreement with brute-force Monte Carlo of the definition at
-omega != 1. The slow Bobylev (omega = 1 gain) comparison lives in
-check_slab_labels.py.
+omega != 1.
 """
 import numpy as np
 import pytest
@@ -13,7 +12,7 @@ import pytest
 from src.collision_table.slab_labels import (SlabGroup, _J01, _J01_tab, _j_table, batch_loss,
                                              pair_gain_density, pair_gain_density_2d,
                                              pair_labels, pair_loss, pair_totals)
-from src.collision_table.slab_oracles import _chf, analytic_loss_w1, mc_pair_labels
+from slab_oracles import _chf, analytic_loss_w1, mc_pair_labels
 
 # Mean inside one box and outside the other; adjacent and overlapping-tail
 # pairs; a self pair.

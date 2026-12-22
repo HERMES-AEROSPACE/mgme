@@ -1,38 +1,26 @@
-"""Box-group collision operator from the low-rank box-pair gain network
-(box_lowrank), for partitions cut in vx AND vy (vz unbounded).
+"""Compiled kernels of the box operator (box_delta): pair losses, pair frames
+and receiver geometry, for partitions cut in vx AND vy (vz unbounded).
 
-Per cell and pair (b, c) of colliding groups (weight n_b n_c, 1/2 for b = c):
+Per pair (b, c) of colliding groups (weight n_b n_c, 1/2 for b = c):
 
   loss  deterministic quadrature: per axis the exact law of g = w - v with
-        V = (v + w)/2 | g a truncated Gaussian (box_labels.axis_g), gz
+        V = (v + w)/2 | g a truncated Gaussian (_axis_g), gz
         integrated in closed form, E[(q + gz^2)^p] and E[(q + gz^2)^p gz^2]
         via the Tricomi U function (tabulated).
-  gain  the network's density of post-collision (vx, vy) in the pair's
-        S = 1 centred frame (S = Tb + Tc), integrated over the receiver
-        boxes (moments 0, 1, 2 per axis of each separable term). Total mass
-        = the exact loss mass. Momentum is matched to the exact loss by a
-        uniform velocity shift of every receiver's gain, and the in-plane
-        energy deficit (the vz part, which the network does not model) is
-        spread over receivers in proportion to mass: conservation of
-        (n, px, py, e) per pair is exact by construction.
 
 Units: groups as BoxGroup (variance T = -1/(2 lam4)), the 2-D solver's lam;
-rates follow the collide() / box_labels convention times sigma_hat.
+losses follow the collide() / slab_labels convention times sigma_hat.
 """
 import math
-import time
 
 import numpy as np
 from numba import njit, prange
 from scipy import special
 
-from . import box_mle as M
+from .box_density import LEV_R, LT, NPAN, TN
 
-TN = np.ascontiguousarray(M.TN)
-NPAN = 20
+TN = np.ascontiguousarray(TN)
 NNODE = NPAN * 4
-LT = 6.0                    # box_net.LT, the layout tails
-LEV_R = M.LEV_R
 
 # ------------------------------------------------------------ gz integrals
 
@@ -114,7 +102,7 @@ def _log_Z(a, b, m, s):
 
 @njit(cache=True)
 def _axis_nodes(ab, bb, mb, Tb, ac, bc, mc, Tc, glx, glw, out, growth=2.5, tail=40.0, n_sing=4):
-    """Nodes of g = w - v on one axis (box_labels.axis_g): out[k] = (g, weight,
+    """Nodes of g = w - v on one axis (_axis_g): out[k] = (g, weight,
     E[v|g], E[v^2|g], E[w|g], E[w^2|g]). Returns the node count."""
     S = Tb + Tc
     sV = math.sqrt(Tb * Tc / S)
@@ -379,133 +367,6 @@ def _theta(Z, R, r, off, pe, s2, th):
             th[4 * pnl + q] = Z[R + off + r * NNODE + 4 * pnl + q] - 0.5 * x * x / s2[r]
 
 
-@njit(parallel=True, cache=True)
-def _gains(Z, R, s2, PX, PY, CS, Lb, Lc, EC, xe, ye, gx, gw, G, bad, fb, sh, vz_model, shift_max, dz):
-    """Per pair gain (Kx, Ky, 4) = (mass, px, py, e) in the physical frame,
-    conserving the exact loss totals. Z: raw network outputs (npair, R(1 + 2*80)).
-
-    vz energy per receiver: vz_model 0 = uniform per unit mass (the total from
-    energy conservation); 1 = t(v_xy) = alpha + beta |v_xy - c|^2 with alpha,
-    beta from energy conservation and the exact cross moment EC[1]. dz[k]
-    records (conservation vz energy - exact E[vz'^2] = EC[0]) / EC[0], the
-    net's in-plane energy error in units of the exact vz energy (diagnostic
-    only, BoxRates.last['dz']). Where the rule-1
-    2x2 solve is degenerate or non-finite the pair falls back to rule 0 and
-    fb[k] is set. A pair whose Galilean momentum correction exceeds
-    shift_max * sqrt(S) is rejected (bad[k] and sh[k]): the uniform shift would
-    carry light tail receivers' means outside their boxes (unrealizable groups)."""
-    npair = Z.shape[0]
-    Kx, Ky = xe.size - 1, ye.size - 1
-    for k in prange(npair):
-        Ak = np.empty(R)
-        zm = -np.inf
-        for r in range(R):
-            zm = max(zm, Z[k, r])
-        zs = 0.0
-        for r in range(R):
-            Ak[r] = math.exp(Z[k, r] - zm)
-            zs += Ak[r]
-        for r in range(R):
-            Ak[r] /= zs
-        th = np.empty(NNODE)
-        fx, fy, sS = CS[k, 0], CS[k, 1], CS[k, 2]
-        M0 = Lb[k, 0] + Lc[k, 0]
-        ax = (Lb[k, 1] + Lc[k, 1]) / M0              # exact gain centroid
-        ay = (Lb[k, 2] + Lc[k, 2]) / M0
-        exn = np.empty(Kx + 1); eyn = np.empty(Ky + 1)
-        for i in range(Kx + 1):
-            exn[i] = (xe[i] - fx) / sS
-        for j in range(Ky + 1):
-            eyn[j] = (ye[j] - fy) / sS
-        exn[0] = -1e300; exn[Kx] = 1e300; eyn[0] = -1e300; eyn[Ky] = 1e300
-        Fx = np.empty((R, Kx, 5)); Fy = np.empty((R, Ky, 5))
-        tmpx = np.empty((Kx, 5)); tmpy = np.empty((Ky, 5))
-        Zk = Z[k]
-        for r in range(R):
-            _theta(Zk, R, r, 0, PX[k], s2, th)
-            _factor_moments(th, PX[k], exn, (ax - fx) / sS, gx, gw, tmpx)
-            _theta(Zk, R, r, R * NNODE, PY[k], s2, th)
-            _factor_moments(th, PY[k], eyn, (ay - fy) / sS, gx, gw, tmpy)
-            Fx[r] = tmpx; Fy[r] = tmpy
-        g = G[k]
-        S = sS * sS
-        Qb = np.empty((Kx, Ky))
-        Q2b = np.empty((Kx, Ky))
-        sp = 0.0; sq = 0.0; se = 0.0; sQ = 0.0; sQ2 = 0.0
-        for i in range(Kx):
-            for j in range(Ky):
-                m00 = 0.0; m10 = 0.0; m01 = 0.0; m2 = 0.0; m4 = 0.0
-                for r in range(R):
-                    a0 = Ak[r]
-                    m00 += a0 * Fx[r, i, 0] * Fy[r, j, 0]
-                    m10 += a0 * Fx[r, i, 1] * Fy[r, j, 0]
-                    m01 += a0 * Fx[r, i, 0] * Fy[r, j, 1]
-                    m2 += a0 * (Fx[r, i, 2] * Fy[r, j, 0] + Fx[r, i, 0] * Fy[r, j, 2])
-                    m4 += a0 * (Fx[r, i, 4] * Fy[r, j, 0] + 2.0 * Fx[r, i, 2] * Fy[r, j, 2]
-                                + Fx[r, i, 0] * Fy[r, j, 4])
-                g[i, j, 0] = M0 * m00
-                g[i, j, 1] = M0 * (ax * m00 + sS * m10)
-                g[i, j, 2] = M0 * (ay * m00 + sS * m01)
-                g[i, j, 3] = M0 * ((ax * ax + ay * ay) * m00 + 2 * sS * (ax * m10 + ay * m01) + S * m2)
-                Qb[i, j] = M0 * S * m2
-                Q2b[i, j] = M0 * S * S * m4
-                sp += g[i, j, 1]; sq += g[i, j, 2]; sQ += Qb[i, j]; sQ2 += Q2b[i, j]
-        # Galilean shift to the exact momentum
-        dux = (Lb[k, 1] + Lc[k, 1] - sp) / M0
-        duy = (Lb[k, 2] + Lc[k, 2] - sq) / M0
-        if not (dux * dux + duy * duy <= shift_max * shift_max * S):
-            bad[k] = True
-            sh[k] = True
-            continue
-        mtot = 0.0
-        for i in range(Kx):
-            for j in range(Ky):
-                m = g[i, j, 0]
-                g[i, j, 3] += 2 * (dux * g[i, j, 1] + duy * g[i, j, 2]) + (dux * dux + duy * duy) * m
-                g[i, j, 1] += dux * m
-                g[i, j, 2] += duy * m
-                se += g[i, j, 3]
-                mtot += m
-        Ez = Lb[k, 3] + Lc[k, 3] - se                  # vz energy of the gain (conservation)
-        if not (Ez > 0.0) or not (abs(mtot - M0) <= 1e-10 * M0):
-            bad[k] = True
-            continue
-        dz[k] = (Ez - EC[k, 0]) / EC[k, 0]
-        uniform = vz_model == 0
-        pos = 0.0
-        if not uniform:
-            # (alpha, beta) solve; det -> 0 (gain in one receiver, Cauchy-Schwarz
-            # equality) gives inf * 0 = NaN below, so fall back to the uniform rule
-            det = M0 * sQ2 - sQ * sQ
-            if not (det > 1e-12 * M0 * sQ2):
-                uniform = True
-            else:
-                alpha = (Ez * sQ2 - sQ * EC[k, 1]) / det
-                beta = (M0 * EC[k, 1] - sQ * Ez) / det
-                for i in range(Kx):
-                    for j in range(Ky):
-                        v = alpha * g[i, j, 0] + beta * Qb[i, j]
-                        if v < 0.0:
-                            v = 0.0
-                        Qb[i, j] = v
-                        pos += v
-                if not (math.isfinite(alpha) and math.isfinite(beta) and math.isfinite(pos)):
-                    uniform = True
-            if uniform:
-                fb[k] = True
-        if uniform:
-            for i in range(Kx):
-                for j in range(Ky):
-                    g[i, j, 3] += Ez / M0 * g[i, j, 0]
-            continue
-        if not (pos > 0.0):
-            bad[k] = True
-            continue
-        for i in range(Kx):
-            for j in range(Ky):
-                g[i, j, 3] += Qb[i, j] * (Ez / pos)
-
-
 @njit(cache=True)
 def _scatter(out, pc, pb, pg, w, sig, G, Lb, Lc, rmap, skip):
     for k in range(pc.size):
@@ -526,111 +387,3 @@ def _scatter(out, pc, pb, pg, w, sig, G, Lb, Lc, rmap, skip):
         out[c, b_, 1] -= f * Lb[k, 1]; out[c, g_, 1] -= f * Lc[k, 1]
         out[c, b_, 2] -= f * Lb[k, 2]; out[c, g_, 2] -= f * Lc[k, 2]
         out[c, b_, 4] -= f * Lb[k, 3]; out[c, g_, 4] -= f * Lc[k, 3]
-
-
-# ------------------------------------------------------------ operator
-
-class BoxRates:
-    """Collision rates k (nc, G, 5) for all cells from the box network."""
-
-    def __init__(self, net_path, omega, sigma_hat, bounds, rho_floor, pair_thr=1e-14, n_loss=6,
-                 n_gain=8, chunk=20000, threads=None, vz_model=1, shift_max=0.5):
-        import torch
-        from . import box_lowrank as BL
-        from . import box_net as BN
-        self.torch = torch
-        if threads:
-            torch.set_num_threads(int(threads))
-        self.net, self.c = BL.load(net_path)
-        self.R = int(self.c['R'])
-        self.BN = BN
-        self.omega, self.p = float(omega), 1.0 - float(omega)
-        self.sigma_hat, self.rho_floor, self.pair_thr = float(sigma_hat), float(rho_floor), float(pair_thr)
-        self.chunk = int(chunk)
-        self.vz_model = int(vz_model)
-        self.shift_max = float(shift_max)
-        b = np.asarray(bounds, float)
-        if not (np.all(np.isinf(b[:, 4])) or np.unique(b[:, 4:6], axis=0).shape[0] == 1):
-            raise ValueError('box groups must all span the same vz range')
-        self.xe = np.unique(np.concatenate([b[:, 0], b[:, 1]]))
-        self.ye = np.unique(np.concatenate([b[:, 2], b[:, 3]]))
-        Kx, Ky = self.xe.size - 1, self.ye.size - 1
-        if Kx * Ky != b.shape[0]:
-            raise ValueError('groups must tile a rectilinear vx-vy grid')
-        self.rmap = np.full((Kx, Ky), -1, np.int64)
-        for g in range(b.shape[0]):
-            i = int(np.searchsorted(self.xe, b[g, 0])); j = int(np.searchsorted(self.ye, b[g, 2]))
-            self.rmap[i, j] = g
-        self.bounds = b
-        self.glx, self.glw = np.polynomial.legendre.leggauss(int(n_loss))
-        self.gx, self.gw = np.polynomial.legendre.leggauss(int(n_gain))
-        self.tab = k_table(self.p)
-        self.timers = dict(prepare=0.0, net=0.0, gains=0.0, scatter=0.0)
-        self.stats = dict(pairs=0, bad=0, bad_weight=0.0, vz_fallback=0, shift_reject=0, shift_reject_weight=0.0)
-        self.s2 = BL.base_widths(self.R) ** 2          # box_lowrank.params_of's Gaussian base
-
-    def groups(self, lam, ok, U):
-        """(nc, G, 7) BoxGroup rows and the collider mask."""
-        b = self.bounds
-        lam4 = lam[:, :, 4]
-        col = ok & (lam4 < -1e-12) & (U[:, :, 0] > self.rho_floor)
-        T = np.where(col, -1.0 / (2.0 * np.where(col, lam4, -1.0)), 1.0)
-        grp = np.empty(U.shape[:2] + (7,))
-        grp[..., 0] = b[None, :, 0]; grp[..., 1] = b[None, :, 1]; grp[..., 2] = lam[:, :, 1] * T
-        grp[..., 3] = b[None, :, 2]; grp[..., 4] = b[None, :, 3]; grp[..., 5] = lam[:, :, 2] * T
-        grp[..., 6] = T
-        return grp, col
-
-    def pairs(self, U, col):
-        nc, G = col.shape
-        iu, ju = np.triu_indices(G)
-        n = np.where(col, U[:, :, 0], 0.0)
-        w = n[:, iu] * n[:, ju] * np.where(iu == ju, 0.5, 1.0)[None, :]
-        wsum = w.sum(1, keepdims=True)
-        keep = w > self.pair_thr * wsum
-        pc, pk = np.nonzero(keep)
-        return pc, iu[pk], ju[pk], w[pc, pk]
-
-    def network(self, X):
-        """Raw network outputs (npair, R(1 + 2*80)) in float64."""
-        torch = self.torch
-        xmu = self.c['xmu'].float(); xsd = self.c['xsd'].float()
-        Z = np.empty((X.shape[0], self.R * (1 + 2 * NNODE)))
-        with torch.no_grad():
-            for i in range(0, X.shape[0], self.chunk):
-                xb = (torch.from_numpy(X[i:i + self.chunk]) - xmu) / xsd
-                Z[i:i + self.chunk] = self.net(xb).numpy()
-        return Z
-
-    def __call__(self, U, lam, ok):
-        t0 = time.perf_counter()
-        grp, col = self.groups(lam, ok, U)
-        pc, pb, pg, w = self.pairs(U, col)
-        npair = pc.size
-        Lb = np.empty((npair, 4)); Lc = np.empty((npair, 4)); EC = np.empty((npair, 2))
-        X = np.empty((npair, 13)); PX = np.empty((npair, NPAN + 1)); PY = np.empty((npair, NPAN + 1))
-        CS = np.empty((npair, 3))
-        _prepare(pc, pb, pg, np.ascontiguousarray(grp), self.p, self.glx, self.glw, self.tab, Lb, Lc, EC, X, PX, PY, CS)
-        t1 = time.perf_counter()
-        Z = self.network(X.astype(np.float32))
-        t2 = time.perf_counter()
-        Kx, Ky = self.rmap.shape
-        Gn = np.empty((npair, Kx, Ky, 4))
-        bad = np.zeros(npair, np.bool_)
-        fb = np.zeros(npair, np.bool_)
-        sh = np.zeros(npair, np.bool_)
-        dz = np.full(npair, np.nan)
-        _gains(Z, self.R, self.s2, PX, PY, CS, Lb, Lc, EC, self.xe, self.ye, self.gx, self.gw, Gn, bad, fb, sh,
-               self.vz_model, self.shift_max, dz)
-        t3 = time.perf_counter()
-        out = np.zeros(U.shape)
-        _scatter(out, pc, pb, pg, w, self.sigma_hat, Gn, Lb, Lc, self.rmap, bad)
-        t4 = time.perf_counter()
-        self.last = dict(pc=pc, pb=pb, pg=pg, w=w, X=X, Lb=Lb, Lc=Lc, EC=EC, bad=bad, vz_fallback=fb, shift_reject=sh, dz=dz)
-        tm = self.timers
-        tm['prepare'] += t1 - t0; tm['net'] += t2 - t1; tm['gains'] += t3 - t2; tm['scatter'] += t4 - t3
-        self.stats['pairs'] += npair; self.stats['bad'] += int(bad.sum()); self.stats['vz_fallback'] += int(fb.sum())
-        self.stats['shift_reject'] += int(sh.sum())
-        self.stats['shift_reject_weight'] = float(w[sh].sum() / max(w.sum(), 1e-300))
-        self.stats['bad_weight'] = float(w[bad].sum() / max(w.sum(), 1e-300))
-        return out

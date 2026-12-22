@@ -82,12 +82,12 @@ def _quiet_lams(U, cells, lam1, bounds, rho_floor, n_sigma):
 
 
 class QuietCells:
-    def __init__(self, bounds, thr, dt, omega, rho_floor, n_sigma, buffer=0):
+    def __init__(self, bounds, thr, dt, omega, rho_floor, n_sigma):
         self.bounds = np.ascontiguousarray(bounds, float)
         b = self.bounds
         self.union = np.array([[b[0, 0], b[-1, 1], b[0, 2], b[0, 3], b[0, 4], b[0, 5]]])
         self.thr, self.dt, self.omega = float(thr), float(dt), float(omega)
-        self.rho_floor, self.n_sigma, self.buffer = rho_floor, n_sigma, int(buffer)
+        self.rho_floor, self.n_sigma = rho_floor, n_sigma
         self.active = None
         self.lam1 = None
         self.active_steps = 0
@@ -132,10 +132,6 @@ class QuietCells:
         T = 2.0 * (tot[:, 4] / n - ux * ux) / 3.0
         est = dist * self.tau_c(n, T) / self.dt
         act = np.where(self.active, dist >= 0.5 * self.thr, est > self.thr)
-        for _ in range(self.buffer):
-            a = act.copy()
-            act[1:] |= a[:-1]
-            act[:-1] |= a[1:]
         act[0] = act[-1] = True
         act |= ~np.isfinite(dist)
         self.active = act

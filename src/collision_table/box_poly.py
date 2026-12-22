@@ -23,13 +23,42 @@ from itertools import combinations_with_replacement
 
 import numpy as np
 from numba import njit
+from scipy.special import erf
 
 from . import box_delta as BD
 from . import box_fast as BF
-from .box_linear import cell_state, maxwellian_moments
 from ..physics.maxent_batch import fit_cells_analytic
 
 _C4 = (0, 1, 2, 4)
+
+
+def _axis_moments(lo, hi, u, T):
+    """int v^m N(u, T) dv over [lo, hi], m = 0, 1, 2 (edges may be infinite)."""
+    s = np.sqrt(T)
+    a, b = (lo - u) / s, (hi - u) / s
+    fa, fb = np.where(np.isfinite(a), a, 0.0), np.where(np.isfinite(b), b, 0.0)
+    pa = np.where(np.isfinite(a), np.exp(-0.5 * fa * fa), 0.0) / np.sqrt(2.0 * np.pi)
+    pb = np.where(np.isfinite(b), np.exp(-0.5 * fb * fb), 0.0) / np.sqrt(2.0 * np.pi)
+    m0 = 0.5 * (erf(b / np.sqrt(2.0)) - erf(a / np.sqrt(2.0)))
+    m1 = pa - pb
+    m2 = m0 + fa * pa - fb * pb
+    return m0, u * m0 + s * m1, u * u * m0 + 2.0 * u * s * m1 + T * m2
+
+
+def cell_state(U):
+    """n, u (N, 3), T (variance) of the cells."""
+    t = U.sum(axis=1)
+    n = t[:, 0]
+    u = t[:, 1:4] / n[:, None]
+    return n, u, (t[:, 4] / n - (u * u).sum(axis=1)) / 3.0
+
+
+def maxwellian_moments(n, u, T, bounds):
+    """Moments (N, G, 5) of the cells' Maxwellians on the boxes."""
+    (x0, x1, x2), (y0, y1, y2), (z0, z1, z2) = (
+        _axis_moments(bounds[None, :, 2 * k], bounds[None, :, 2 * k + 1], u[:, k, None], T[:, None]) for k in range(3))
+    return n[:, None, None] * np.stack([x0 * y0 * z0, x1 * y0 * z0, x0 * y1 * z0, x0 * y0 * z1,
+                                        x2 * y0 * z0 + x0 * y2 * z0 + x0 * y0 * z2], axis=-1)
 
 
 def monomials(degree):

@@ -107,7 +107,8 @@ def _fill_sup(cells, choice, sup_tab, blk_iv, lamI, okI, lam, ok, lamS, okS):
 
 
 class Condenser:
-    def __init__(self, bounds, thr, rho_floor, n_sigma, lw_max=1.5):
+    def __init__(self, bounds, thr, rho_floor, n_sigma, lw_max=1.2):
+        """lw_max: largest super-group window, log of its width in its own sigma (network coverage)."""
         self.bounds = np.ascontiguousarray(bounds, float)
         G = self.G = len(bounds)
         if G > 16:

@@ -54,7 +54,7 @@ def main(argv=None):
     ax.set(aspect='equal', xlabel='$x/L$', ylabel='$y/L$', xlim=(x[0], x[-1]), ylim=(0, y[-1]))
     ax.set_xticks([v for v in np.arange(-20, 21) * 0.5 if x[0] - 1e-9 <= v <= x[-1] + 1e-9 and v != 0.5])   # 0.5: 'plate' label
     name = f"MC, {c['SIMULATION_PARAMS']['n_coll']:,} collisions per cell" if c['SIMULATION_PARAMS']['collisions'] == 'mc' \
-        else f"surrogate {c['SIMULATION_PARAMS']['box']['model']}"
+        else c['SIMULATION_PARAMS']['collisions']
     ax.set_title(f"Pressure, Ma {pl['mach']:g}, Kn {pl['kn']:g} ({name}; {when})", fontsize=9)
     fig.colorbar(m, ax=ax, shrink=0.8, pad=0.02, label=r'$(p-p_\infty)/p_\infty$  [%]')
     out = a.out or f"plots/plate/pressure_{os.path.basename(os.path.normpath(a.run))}" + (f'_U{a.step}' if a.step else '')

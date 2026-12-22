@@ -136,17 +136,13 @@ def run(cfg=None, outdir='simulation_data_couette', verbose=True, max_steps=0):
         raise ValueError(f"collisions must be 'mc', 'off' or 'slab', not {collisions!r}")
     fast_rates = None
     if collisions == 'slab':
-        # Slab gain network (collision_table.slab_fast): exact loss + learned
-        # gain, conservative per pair. Its groups have NO transverse drift
+        # Slab network (collision_table.slab_fast). Its groups have NO transverse drift
         # (vy, vz ~ N(0, T)), so py rates are zero: Fourier only for now.
         if any(abs(w.get('u_w', 0.0) or 0.0) > 0 for w in walls.values()):
             raise ValueError("collisions='slab' has no transverse drift (py rates are zero): "
                              'moving walls (Couette) need the extended model; use u_w = 0 (Fourier)')
-        from ..collision_table import slab_gain_nn as SG
         from ..collision_table.slab_fast import FastRates
-        model = sp.get('slab_model', 's192w')
-        fast_rates = FastRates(SG.GainNet(os.path.join(SG.RES, f'gain_nn_{model}.npz')), omega, sigma_hat,
-                               bounds, sp['rho_floor'], 1e-14, dtype=np.float32)
+        fast_rates = FastRates(omega, sigma_hat, bounds, sp['rho_floor'])
 
     # Time step. VHS collision rate in these units (sigma = sigma_ref at T = 1):
     # nu = 2 n sqrt(2/pi) T^(1-omega). Bound n and T over the run by the
@@ -312,23 +308,16 @@ def main(argv=None):
     ap.add_argument('--t-end', type=float, default=None)
     ap.add_argument('--max-steps', type=int, default=0)
     ap.add_argument('--collisions', choices=['mc', 'off', 'slab'], default=None)
-    ap.add_argument('--slab-model', default=None, help="gain network tag for --collisions slab (default s192w)")
     ap.add_argument('--gap', type=float, default=None, help='gap in lambda_ref (Kn_ref = 1/gap)')
     ap.add_argument('--num-cells', type=int, default=None)
     ap.add_argument('--cuts', default=None, help='comma-separated interior vx cuts, e.g. -1,0,1')
     ap.add_argument('--n-coll', type=int, default=None)
-    ap.add_argument('--ic', choices=['rest', 'linear'], default=None)
-    ap.add_argument('--flux', choices=['kt', 'upwind'], default=None,
-                    help="interior interface flux: KT/Rusanov or per-group upwind")
     ap.add_argument('--tw', default=None, help='wall temperatures LEFT,RIGHT (diffuse/maxwell walls)')
     ap.add_argument('--uw', default=None, help='wall y-velocities LEFT,RIGHT, e.g. 0,0 for Fourier')
-    ap.add_argument('--vbox', default=None,
-                    help='velocity-box half-widths CX,CY,CZ (symmetric), e.g. 6,6,6')
     a = ap.parse_args(argv)
     cfg = default_config()
     sp, phys = cfg['SIMULATION_PARAMS'], cfg['PHYS_SPACE']
-    for key, val in [('t_end', a.t_end), ('collisions', a.collisions), ('n_coll', a.n_coll), ('ic', a.ic),
-                     ('flux', a.flux), ('slab_model', a.slab_model)]:
+    for key, val in [('t_end', a.t_end), ('collisions', a.collisions), ('n_coll', a.n_coll)]:
         if val is not None:
             sp[key] = val
     if a.gap is not None:
@@ -343,9 +332,6 @@ def main(argv=None):
             if len(lr) != 2:
                 raise SystemExit(f'--{key.replace("_", "").lower()} needs LEFT,RIGHT')
             cfg['WALLS']['left'][key], cfg['WALLS']['right'][key] = lr
-    if a.vbox:
-        cx, cy, cz = (float(v) for v in a.vbox.split(','))
-        cfg['VELOCITY_SPACE'].update(cx_range=(-cx, cx), cy_range=(-cy, cy), cz_range=(-cz, cz))
     run(cfg, outdir=a.outdir, max_steps=a.max_steps)
 
 

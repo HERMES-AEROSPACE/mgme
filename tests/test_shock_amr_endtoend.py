@@ -1,24 +1,16 @@
 """End-to-end smoke of the real shock driver: a few steps of run_simulation()
-for each collision model, in-process (one joblib worker), writing to a temp
+in-process (one joblib worker), writing to a temp
 dir. Checks that the full step (BC, AMR signal pass, batched maxent fit,
-collide or surrogate, analytic flux, KT transport, dump-step diagnostics)
+collide, analytic flux, KT transport, dump-step diagnostics)
 runs and leaves a finite state of the expected shape.
 
 Earlier versions re-implemented the driver loop inline, which let the copy
 drift from the driver; this runs the driver itself.
 """
-import os
-
 import numpy as np
-import pytest
 
 from src.config_1d import PHYS_SPACE
 from src.physics.collide import seed_collide
-
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SURROGATE = os.path.join(ROOT, 'src', 'collision_table', 'results',
-                         'shock_Ma3_7g_pair_v3.npz')
-MA3_CUTS = '-2.375,0,0.75,2.3125,3.875,5.4375'   # partition the model was trained on
 
 
 def _run(monkeypatch, tmp_path, n_steps, **env):
@@ -49,11 +41,3 @@ def test_end_to_end_mc(monkeypatch, tmp_path):
         assert (tmp_path / name).exists()
     Tx = np.load(tmp_path / 'Tx50.npy')
     assert np.all(np.isfinite(Tx)) and np.all(Tx[1:-1] > 0.0)
-
-
-@pytest.mark.skipif(not os.path.exists(SURROGATE), reason='surrogate model not present')
-def test_end_to_end_surrogate(monkeypatch, tmp_path):
-    """Collision surrogate on its fixed 7-group Ma3 partition."""
-    U = _run(monkeypatch, tmp_path, 50, MGME_FIXED_CUTS=MA3_CUTS,
-             MGME_COLLISION='surrogate', MGME_SURROGATE=SURROGATE)
-    _check(U, n_groups=7)

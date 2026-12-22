@@ -1,5 +1,5 @@
 """Equilibrium-exact (Delta) box collision operator, from a box_delta_*.pt
-network pair (box_experiments/train_delta.py).
+network pair (box_teacher.py).
 
     C(f) = sum over couples (b, c) of  w_f [gain - loss](f pair) - w_M [gain - loss](M pair)
 
@@ -34,16 +34,17 @@ import numpy as np
 from numba import njit, prange
 
 from . import box_fast as BF
-from . import box_lowrank as LR
+from . import box_density as BD
 
 NN = BF.NNODE
-XCLIP = 12.0            # train_delta.XCLIP
+XCLIP = 12.0            # box_teacher.XCLIP
 OMEGA_NET = 0.7
+MODEL = 'box_delta_pilot'      # results/<MODEL>.npz
 RES = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'results')
 
 
 def export(tag):
-    """results/box_delta_TAG.pt (train_delta.py) -> .npz for DeltaNet. Needs torch."""
+    """results/box_delta_TAG.pt (box_teacher.py) -> .npz for DeltaNet. Needs torch."""
     import torch
     c = torch.load(os.path.join(RES, f'box_delta_{tag}.pt'), weights_only=False)
     out = dict(R_H=c['R_H'], R_Z=c['R_Z'], xmu=c['xmu'].numpy(), xsd=c['xsd'].numpy(), omega=OMEGA_NET)
@@ -222,16 +223,16 @@ def _gains(ZH, ZZ, RH, RZ, s2H, s2Z, PX, PY, CS, Lb, Lc, EC, use, xe, ye, gx, gw
                 G[k, i, j, 3] = M0 * ((ax * ax + ay * ay) * m0 + 2.0 * (ax * x1 + ay * y1) + r2) + EC[k, 0] * m[i, j, 4]
 
 
-class BoxDeltaRates(BF.BoxRates):
-    """Collision rates (nc, G, 5) for all cells; called as box_fast.BoxRates."""
+class BoxDeltaRates:
+    """Collision rates (nc, G, 5) for all cells. bounds: a rectilinear vx-vy grid of boxes, one vz range."""
 
-    def __init__(self, net_path, omega, sigma_hat, bounds, rho_floor, pair_thr=1e-12, n_loss=4, n_gain=8,
-                 chunk=10000, threads=None, shift_max=0.5, dil_max=0.3):
+    def __init__(self, omega, sigma_hat, bounds, rho_floor, threads=None, pair_thr=1e-14, n_loss=4, n_gain=8,
+                 chunk=10000, shift_max=0.5, dil_max=0.3):
         if abs(float(omega) - OMEGA_NET) > 1e-9:
-            raise ValueError(f'the Delta box networks are trained for omega = {OMEGA_NET}, not {omega}')
-        self.net = DeltaNet(net_path, threads or 1)
+            raise ValueError(f'the box networks are trained for omega = {OMEGA_NET}, not {omega}')
+        self.net = DeltaNet(os.path.join(RES, f'{MODEL}.npz'), threads or 1)
         (RH, RZ) = self.net.R
-        self.s2H, self.s2Z = LR.base_widths(RH) ** 2, LR.base_widths(RZ) ** 2
+        self.s2H, self.s2Z = BD.base_widths(RH) ** 2, BD.base_widths(RZ) ** 2
         self.p, self.sigma_hat = 1.0 - float(omega), float(sigma_hat)
         self.rho_floor, self.pair_thr, self.chunk = float(rho_floor), float(pair_thr), int(chunk)
         self.shift_max, self.dil_max = float(shift_max), float(dil_max)
@@ -250,6 +251,18 @@ class BoxDeltaRates(BF.BoxRates):
         self.tab = BF.k_table(self.p)
         self.timers = dict(prepare=0.0, net=0.0, gains=0.0)
         self.stats = dict(calls=0, couples=0, bad=0, bad_weight_max=0.0, shift_max=0.0, dil_max=0.0)
+
+    def groups(self, lam, ok, U):
+        """(nc, G, 7) BoxGroup rows and the collider mask."""
+        b = self.bounds
+        lam4 = lam[:, :, 4]
+        col = ok & (lam4 < -1e-12) & (U[:, :, 0] > self.rho_floor)
+        T = np.where(col, -1.0 / (2.0 * np.where(col, lam4, -1.0)), 1.0)
+        grp = np.empty(U.shape[:2] + (7,))
+        grp[..., 0] = b[None, :, 0]; grp[..., 1] = b[None, :, 1]; grp[..., 2] = lam[:, :, 1] * T
+        grp[..., 3] = b[None, :, 2]; grp[..., 4] = b[None, :, 3]; grp[..., 5] = lam[:, :, 2] * T
+        grp[..., 6] = T
+        return grp, col
 
     def couples(self, U, nf, nM):
         """Cell, b, c, w_f, w_M of every couple whose f or M weight matters."""

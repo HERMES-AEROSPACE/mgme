@@ -5,10 +5,10 @@ The Delta form needs the network on two kinds of pair:
   M pairs  the cell Maxwellian on the SAME box edges (bounded by the velocity
            domain like f: then f = M gives an identical pair and the bracket
            sum[f pair - M pair] is exactly zero; open outer M boxes left a
-           floor in delta_pairfit.py)
+           floor)
 and it must be smooth along the path from one to the other, so every sampled
 (b, c) gets BOTH its f pair and its M pair, drawn with the same random numbers
-(common random numbers: correlated label noise, as in delta_pairfit crn).
+(common random numbers: correlated label noise).
 
 Cells
   mc     MC 2-D oblique Ma3 shock snapshots (a45 -> train, a0 -> val)
@@ -22,9 +22,9 @@ eps = 1 (40%), U(0.2, 1) (30%), log-uniform(0.01, 0.2) (30%).
 Pairs: union pruning as the solver (f or M weight > 1e-12 of the cell total);
 K per cell, half uniform over the kept pairs, half by sqrt(weight).
 
-Labels per pair, S = 1 centred frame (box_net.normalize_pair / layouts):
+Labels per pair, S = 1 centred frame (box_density.normalize_pair / layouts):
   H   (160, 160) gain landing-point histogram on the layout sub-cells
-      (box_lowrank convention, NSUB = 8), normalized to 1
+      (box_density convention, NSUB = 8), normalized to 1
   Hz  (80, 80) vz'^2-weighted histogram (NSUB = 4), normalized to 1
   zf  sampled E[vz'^2] / sampled mass (check against exact EC)
   RM  (Kx, Ky, 5) sampled receiver moments (n, x, y, x^2 + y^2, vz^2) on the cell's own
@@ -35,9 +35,9 @@ Meta: source, cell, eps, kind (0 f / 1 M), b, c, w (pair weight), frame.
 Output: shards results/box_delta_data/{split}_{cell:05d}.npz (one per cell,
 so a run can be resumed and memory stays flat).
 
-    python delta_data.py gen SPLIT N_CELLS [N_SAMPLES K JOBS SEED0]
+    python -m src.collision_table.box_teacher_data gen SPLIT N_CELLS [N_SAMPLES K JOBS SEED0]
         split train: synth + a45;  val: synth + a0 (different seeds)
-    python delta_data.py check SPLIT      summary + f = M identity test
+    python -m src.collision_table.box_teacher_data check SPLIT      summary + f = M identity test
 """
 import json
 import math
@@ -47,23 +47,18 @@ import time
 from pathlib import Path as _P
 
 HERE = _P(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parents[2]))
-sys.path.insert(0, str(HERE))
-RES = HERE.parent / 'results'
+RES = HERE / 'results'
 OUT = RES / 'box_delta_data'
 
 import numpy as np
 from scipy.special import ndtr
 
-from src.collision_table import box_fast as BF
-from src.collision_table import box_mle as M
-from src.collision_table import box_net as BN
-from src.collision_table import box_lowrank as LR
-from src.collision_table.box_labels import BoxGroup
+from . import box_fast as BF
+from . import box_density as BD
+from .box_density import BoxGroup
+from ..physics.maxent_batch import fit_cells_analytic
 
-import delta_pairfit as DP
-
-RUNS = HERE.parents[2] / 'simulation_data_2d' / 'oblique_Ma3_36g'
+RUNS = HERE.parents[1] / 'simulation_data_2d' / 'oblique_Ma3_36g'
 MC_STATES = ['U6000.npy', 'U7500.npy', 'U9296.npy']
 CFG = json.load(open(RUNS / 'a45' / 'config.json'))
 OMEGA = float(CFG['GAS']['omega'])
@@ -72,6 +67,53 @@ NSUB_H, NSUB_Z = 8, 4
 
 
 # ------------------------------------------------------------ cells
+
+def tn_moments(a, b, m, s):
+    """(P, <v>, <v^2>) of N(m, s^2) truncated to [a, b]."""
+    al, be = (a - m) / s, (b - m) / s
+    P = ndtr(be) - ndtr(al)
+    pa = np.exp(-0.5 * al ** 2) / math.sqrt(2 * math.pi) if np.isfinite(al) else 0.0
+    pb = np.exp(-0.5 * be ** 2) / math.sqrt(2 * math.pi) if np.isfinite(be) else 0.0
+    if P < 1e-300:
+        return 0.0, m, m * m
+    r1 = (pa - pb) / P
+    ta = al * pa if np.isfinite(al) else 0.0
+    tb = be * pb if np.isfinite(be) else 0.0
+    r2 = (ta - tb) / P
+    mean = m + s * r1
+    var = s * s * (1 + r2 - r1 * r1)
+    return P, mean, var + mean * mean
+
+
+def maxwell(U):
+    t = U.sum(0)
+    N = t[0]; ux = t[1] / N; uy = t[2] / N; uz = t[3] / N
+    Tc = (t[4] / N - ux * ux - uy * uy - uz * uz) / 3.0
+    return N, ux, uy, Tc
+
+
+def maxwell_box_moments(N, ux, uy, Tc, b):
+    """(G, 5) moments of the cell Maxwellian cut to the solver's boxes."""
+    s = math.sqrt(Tc)
+    out = np.zeros((b.shape[0], 5))
+    for g in range(b.shape[0]):
+        Px, mx, x2 = tn_moments(b[g, 0], b[g, 1], ux, s)
+        Py, my, y2 = tn_moments(b[g, 2], b[g, 3], uy, s)
+        n = N * Px * Py
+        out[g] = [n, n * mx, n * my, 0.0, n * (x2 + y2 + Tc)]
+    return out
+
+
+def f_groups(Ue, b, cfg):
+    """Fitted f groups of one cell: rows (G, 7) and densities (G,) (0 = not colliding)."""
+    sp = cfg['SIMULATION_PARAMS']
+    lam, ok = fit_cells_analytic(Ue[None], np.zeros((1,) + Ue.shape), b, sp['rho_floor'], sp['n_sigma'])
+    lam, ok = lam[0], ok[0]
+    col = ok & (lam[:, 4] < -1e-12) & (Ue[:, 0] > sp['rho_floor'])
+    T = np.where(col, -1.0 / (2.0 * np.where(col, lam[:, 4], -1.0)), 1.0)
+    rows = np.column_stack([b[:, 0], b[:, 1], lam[:, 1] * T, b[:, 2], b[:, 3], lam[:, 2] * T, T])
+    return rows, np.where(col, Ue[:, 0], 0.0)
+
 
 def mc_cell(rng, run):
     d = RUNS / run
@@ -117,7 +159,7 @@ def synth_cell(rng):
                   for i in range(len(xe) - 1) for j in range(len(ye) - 1)])
     U = np.zeros((b.shape[0], 5))
     for (n, ux, uy, T) in comps:
-        U += DP.maxwell_box_moments(n, ux, uy, T, b)
+        U += maxwell_box_moments(n, ux, uy, T, b)
     return U, b, f'synth Ma{Ma:.2f} th{math.degrees(th):.0f} lam{lam:.2f} nc{len(comps)}'
 
 
@@ -167,11 +209,11 @@ def pair_select(rng, nf, nM, K):
 def pair_labels(rb, rc, N, seed, xe, ye, chunk=500_000):
     """RM (receiver moments on the cell's boxes, physical edges xe, ye), H, Hz, sampled E[vz'^2], exact (Lb, Lc, EC), features, layouts, frame for one pair."""
     gb, gc = BoxGroup(*rb), BoxGroup(*rc)
-    nb, nc_, frame = BN.normalize_pair(gb, gc)
-    pex, pey = BN.layouts(nb, nc_)
+    nb, nc_, frame = BD.normalize_pair(gb, gc)
+    pex, pey = BD.layouts(nb, nc_)
     p = 1.0 - OMEGA
-    cxh, cyh = LR.subcell_edges(pex, NSUB_H), LR.subcell_edges(pey, NSUB_H)
-    cxz, cyz = LR.subcell_edges(pex, NSUB_Z), LR.subcell_edges(pey, NSUB_Z)
+    cxh, cyh = BD.subcell_edges(pex, NSUB_H), BD.subcell_edges(pey, NSUB_H)
+    cxz, cyz = BD.subcell_edges(pex, NSUB_Z), BD.subcell_edges(pey, NSUB_Z)
     nxh, nyh, nxz, nyz = len(cxh) - 1, len(cyh) - 1, len(cxz) - 1, len(cyz) - 1
     H = np.zeros(nxh * nyh); Hz = np.zeros(nxz * nyz)
     cx, cy, sS = frame
@@ -184,8 +226,8 @@ def pair_labels(rb, rc, N, seed, xe, ye, chunk=500_000):
     done = 0
     while done < N:
         m = min(chunk, N - done)
-        v, lb = M._sample_group(rng, nb, m)
-        w, lc = M._sample_group(rng, nc_, m)
+        v, lb = BD._sample_group(rng, nb, m)
+        w, lc = BD._sample_group(rng, nc_, m)
         g = np.linalg.norm(w - v, axis=1)
         W = np.exp(lb + lc) * g ** (2 * p)
         V = 0.5 * (v + w)
@@ -217,7 +259,7 @@ def pair_labels(rb, rc, N, seed, xe, ye, chunk=500_000):
     BF.pair_loss(rnb, rnc, p, glx, glw, BF.k_table(p), Lb, Lc, EC)
     wall = RM[:, 0].sum()
     return dict(RM=(RM / wall).reshape(Kx, Ky, 5), H=(H / w0).reshape(nxh, nyh).astype(np.float32), Hz=(Hz / wz).reshape(nxz, nyz).astype(np.float32),
-                zf=wz / w0, Lb=Lb, Lc=Lc, EC=EC, X=BN.features(nb, nc_), PX=pex, PY=pey,
+                zf=wz / w0, Lb=Lb, Lc=Lc, EC=EC, X=BD.features(nb, nc_), PX=pex, PY=pey,
                 frame=np.array(frame), rb=rnb, rc=rnc)
 
 
@@ -233,14 +275,14 @@ def cell_job(split, ci, N, K, seed):
         U, b, desc = mc_cell(rng, 'a45' if split == 'train' else 'a0')
     else:
         U, b, desc = synth_cell(rng)
-    N_, ux, uy, Tc = DP.maxwell(U)
-    Mb = DP.maxwell_box_moments(N_, ux, uy, Tc, b)
+    N_, ux, uy, Tc = maxwell(U)
+    Mb = maxwell_box_moments(N_, ux, uy, Tc, b)
     eps = draw_eps(rng)
     if os.environ.get('DELTA_EPS'):                     # testing: force eps (0 -> f = M)
         eps = float(os.environ['DELTA_EPS'])
     Ue = (1 - eps) * Mb + eps * U
-    rf, nf = DP.f_groups(Ue, b, CFG)
-    rm, nM = m_groups_bounded(*DP.maxwell(Ue), b)
+    rf, nf = f_groups(Ue, b, CFG)
+    rm, nM = m_groups_bounded(*maxwell(Ue), b)
     pb, pc, wf, wm = pair_select(rng, nf, nM, K)
     XE = np.unique(np.concatenate([b[:, 0], b[:, 1]])); YE = np.unique(np.concatenate([b[:, 2], b[:, 3]]))
     recs, meta = [], []
@@ -253,7 +295,7 @@ def cell_job(split, ci, N, K, seed):
                 if wt > 0:
                     rk.append(pair_labels(rows[pb[k]], rows[pc[k]], N, s, XE, YE))
                     mk.append((kind, pb[k], pc[k], wt))
-        # far-tail groups whose truncated-normal normalization underflows (box_mle._tn_logZ = -inf)
+        # far-tail groups whose truncated-normal normalization underflows (box_density._tn_logZ = -inf)
         # give NaN labels: drop the whole couple so f and M stay matched
         if all(np.isfinite(r['H']).all() and np.isfinite(r['Hz']).all() and np.isfinite(r['RM']).all()
                and np.isfinite(r['zf']) for r in rk):
