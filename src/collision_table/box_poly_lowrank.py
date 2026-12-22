@@ -1,0 +1,340 @@
+"""Low-rank form of the per-pair polynomial rates (box_poly): cost ~G^2, not G^3.
+
+With features scaled per GROUP, a pair's polynomial is a sum of products
+(monomial of b) x (monomial of c). Stack phi = n_g x monomials of group g over
+all groups (length J G; J = 20 at degree 3). The whole operator is then one
+quadratic form in phi, and its gain is close to low rank:
+
+    gain = [(phi A) * (phi B)] V^T           A, B (J G, R), V (4G, R)
+    loss of group b = phi_b . K_b . (phi Q_b)    a few partner fields Q_b per group
+
+C(f) = the same for f minus for its Maxwellian, so zero at f = M at any rank.
+(n, px, py, e) are conserved by adding the small missing gain total to the
+groups in proportion to their density.
+
+The gain's error is small against the cell but not against a nearly empty group,
+so the gain is kept realizable: C = R[gain_f - (gain_M - loss_M)] - loss_f, with R
+the projection onto moments a gain can have (density >= 0, mean velocity and
+energy per particle within the range of the pair gains, positive variance). Where
+the gain is not above the low-rank error, R also draws its mean velocity and energy
+per particle to those of loss_M. R leaves loss_M alone: C is still zero at f = M.
+
+A, B, V come from alternating least squares on the gain tensor in coordinates
+where each group's phi has unit second moment over the training mixtures; V is
+then refitted on whole-cell rates of a second set of mixtures, each group's error
+weighed against that group's own collision rate.
+"""
+from itertools import combinations_with_replacement
+
+import numpy as np
+from numba import njit
+
+from .box_poly import _C4, BoxPolyRates, _features, mixtures
+from ..physics.maxent_batch import fit_cells_analytic
+
+
+@njit(cache=True, nogil=True)
+def _phi(n, s, mid, half, par, var, out):
+    """out (N, G, J) = n x monomials of each group's features, scaled per group and clamped to [-1, 1]."""
+    v = np.empty(3)
+    for c in range(n.shape[0]):
+        for g in range(n.shape[1]):
+            if n[c, g] <= 0.0:
+                out[c, g] = 0.0
+                continue
+            for q in range(3):
+                v[q] = min(1.0, max(-1.0, (s[c, g, q] - mid[g, q]) / half[g, q]))
+            out[c, g, 0] = n[c, g]
+            for k in range(1, par.size):
+                out[c, g, k] = out[c, g, par[k]] * v[var[k]]
+
+
+@njit(cache=True, nogil=True)
+def _loss(phi, fields, first, K, out):
+    """out (N, G, 4) = loss of each group: phi_b . K[k] . field k, over the fields k of group b."""
+    for c in range(phi.shape[0]):
+        for g in range(phi.shape[1]):
+            for m in range(4):
+                out[c, g, m] = 0.0
+            for k in range(first[g], first[g + 1]):
+                for m in range(4):
+                    a = 0.0
+                    for j in range(phi.shape[2]):
+                        a += K[k, m, j] * phi[c, g, j]
+                    out[c, g, m] += a * fields[c, k]
+
+
+@njit(cache=True, nogil=True)
+def _realizable(D, LM, noise, shape, lo, hi, vmin, out):
+    """Gain out (N, G, 4) = LM + D made realizable: density >= 0, q = (px, py, e) / n in
+    [lo, hi] (G, 3), variance >= vmin (G,). Where the density is not well above the
+    low-rank error, noise (G,) x the cell's |D|, q is drawn to that of LM (to shape (G, 3)
+    if LM is empty)."""
+    q = np.empty(3)
+    for c in range(D.shape[0]):
+        tot = 0.0
+        for k in range(D.shape[1]):
+            tot += abs(D[c, k, 0])
+        for k in range(D.shape[1]):
+            d = LM[c, k, 0] + D[c, k, 0]
+            if d <= 0.0:
+                out[c, k] = 0.0
+                continue
+            a = d * d / (d * d + (noise[k] * tot) ** 2)
+            for m in range(3):
+                r = LM[c, k, m + 1] / LM[c, k, 0] if LM[c, k, 0] > 0.0 else shape[k, m]
+                q[m] = min(hi[k, m], max(lo[k, m], r + a * ((LM[c, k, m + 1] + D[c, k, m + 1]) / d - r)))
+            out[c, k, 0], out[c, k, 1], out[c, k, 2] = d, d * q[0], d * q[1]
+            out[c, k, 3] = d * max(q[2], q[0] * q[0] + q[1] * q[1] + vmin[k])
+
+
+def _rank(w, tol):
+    """Components (squared singular values w, descending) for a relative tail <= tol."""
+    tail = np.sqrt(np.maximum(w.sum() - np.cumsum(w), 0.0) / w.sum())
+    return min(int((tail > tol).sum()) + 1, w.size)
+
+
+class BoxPolyLowRankRates(BoxPolyRates):
+    """Collision rates (N, G, 5), called as BoxDeltaRates(U, lam, ok).
+
+    rank: R of the gain; loss_tol: relative truncation of each group's loss; shape_noise: a gain
+    below this many times its rms low-rank error takes the shape of the Maxwellian's (see _realizable)."""
+
+    def __init__(self, full, states, rank=512, loss_tol=1e-3, n_iter=300, n_refit=4000, shape_noise=10.0, **kw):
+        self.shape_noise = float(shape_noise)
+        self.rank, self.loss_tol, self.n_iter = int(rank), float(loss_tol), int(n_iter)
+        self._states0, self._n_refit, self._seed = states, int(n_refit), int(kw.get('seed', 0))
+        super().__init__(full, states, **kw)
+        self.summary = (f'gain rank {self.rank}, tensor error {self.tensor_error:.4f}, '
+                        f'{self.first[-1] / len(self.bounds):.1f} loss fields per group')
+
+    # -------------------------------------------------------- training
+    def _split(self, a, n):
+        return [i for i in np.array_split(np.arange(a), n) if i.size]
+
+    def _phi_of(self, V, use):
+        s = np.empty(V.shape[:2] + (3,))
+        _features(V, use, s)
+        out = np.empty(V.shape[:2] + (self.gpar.size,))
+        _phi(np.where(use, V[:, :, 0], 0.0), s, self.gmid, self.ghalf, self.gpar, self.gvar, out)
+        return out
+
+    def _train(self, U, P, n_sigma, floor, chunk=60000):
+        G, NP = len(self.bounds), self.iu.size
+        E = [c for d in range(self.degree + 1) for c in combinations_with_replacement(range(3), d)]
+        ix, J = {c: i for i, c in enumerate(E)}, len(E)
+        self.gpar = np.array([0] + [ix[c[:-1]] for c in E[1:]])
+        self.gvar = np.array([0] + [c[-1] for c in E[1:]])
+        pi, pj = np.array([(i, j) for i in range(J) for j in range(J) if len(E[i]) + len(E[j]) <= self.degree]).T
+
+        lam, ok = fit_cells_analytic(U, np.zeros_like(U), self.bounds, floor, n_sigma)
+        keep, self.full.rho_floor = self.full.rho_floor, floor
+        try:
+            grp, col = self.full.groups(lam, ok, U)
+        finally:
+            self.full.rho_floor = keep
+        s = np.empty(U.shape[:2] + (3,))
+        _features(U, col, s)
+        self.gmid, self.ghalf = np.zeros((G, 3)), np.ones((G, 3))
+        for g in np.nonzero(col.any(0))[0]:
+            z = s[col[:, g], g]
+            self.gmid[g], self.ghalf[g] = 0.5 * (z.min(0) + z.max(0)), np.maximum(0.5 * np.ptp(z, axis=0), 1e-9)
+        phi, unit = self._phi_of(U, col), np.empty(U.shape[:2] + (J,))
+        _phi(col.astype(float), s, self.gmid, self.ghalf, self.gpar, self.gvar, unit)
+        L, Li = np.zeros((G, J, J)), np.zeros((G, J, J))     # E[phi_g phi_g^T] = L L^T, Li = L^-1
+        for g in np.nonzero(col.any(0))[0]:
+            w, V = np.linalg.eigh(phi[:, g].T @ phi[:, g] / len(U))
+            w = np.maximum(w, 1e-8 * w[-1])
+            L[g], Li[g] = V * np.sqrt(w), (V / np.sqrt(w)).T
+
+        T = np.zeros((G, J, G, J, 4 * G))                    # gain; symmetric in the two groups
+        TL = np.zeros((G, G, J, J, 4))                       # loss of b with partner c, [b, c, monomial b, monomial c]
+
+        # range of the pair gains' mean velocity, energy per particle and variance in each group
+        self.glo, self.ghi, self.gvmin = np.full((G, 3), np.inf), np.full((G, 3), -np.inf), np.full(G, np.inf)
+        total = np.zeros((G, 4))
+
+        def ranges(Yg, tot):
+            Y = Yg.reshape(-1, G, 4)
+            total[:] += Y.sum(0)
+            for g in range(G):
+                y = Y[Y[:, g, 0] > 1e-6 * tot, g]
+                if len(y):
+                    q = y[:, 1:] / y[:, :1]
+                    self.glo[g], self.ghi[g] = np.minimum(self.glo[g], q.min(0)), np.maximum(self.ghi[g], q.max(0))
+                    self.gvmin[g] = min(self.gvmin[g], (q[:, 2] - q[:, 0] ** 2 - q[:, 1] ** 2).min())
+
+        def fit(p, c, Yg, Yb, Yc):
+            if c.size < 4 * J:
+                return 2
+            b, d = self.iu[p], self.ju[p]
+            w = U[c, b, 0] * U[c, d, 0]
+            w = np.sqrt(w / w.max())[:, None]
+            F = unit[c, b][:, pi] * unit[c, d][:, pj]
+            X = np.linalg.lstsq(F * w, np.hstack([Yg, Yb, Yc]) * w, rcond=1e-6)[0]
+            full = np.zeros((J, J, X.shape[1]))
+            full[pi, pj] = X
+            full = np.einsum('ik,ijr,jl->klr', L[b], full, L[d], optimize=True)
+            g, lb, lc = full[..., :4 * G], full[..., 4 * G:4 * G + 4], full[..., 4 * G + 4:]
+            if b == d:
+                T[b, :, b] = 0.5 * (g + g.transpose(1, 0, 2))
+                TL[b, b] = lb + lc
+            else:
+                T[b, :, d], T[d, :, b] = 0.5 * g, 0.5 * g.transpose(1, 0, 2)
+                TL[b, d], TL[d, b] = lb, lc.transpose(1, 0, 2)
+            return 0
+
+        a = 0
+        while a < NP:
+            sel, tot, e = [], 0, a
+            while e < NP and (tot == 0 or tot < chunk):
+                c = np.nonzero(col[:, self.iu[e]] & col[:, self.ju[e]])[0]
+                sel.append(c); tot += c.size; e += 1
+            pc = np.concatenate(sel)
+            pk = np.repeat(np.arange(a, e), [c.size for c in sel])
+            Yg, Yb, Yc, bad = self._pair_parts(grp, pc, self.iu[pk], self.ju[pk])
+            ranges(Yg[~bad], Yg[~bad, :, 0].sum(1))
+            Yg = Yg.reshape(pc.size, -1)
+            jobs = [(p, m) for p in range(a, e) for m in (np.nonzero((pk == p) & ~bad)[0],)]
+            res = list(self.pool.map(lambda x: fit(x[0], pc[x[1]], Yg[x[1]], Yb[x[1]], Yc[x[1]]), jobs))
+            self.stats['dropped_pairs'] += res.count(2)
+            a = e
+
+        none = ~np.isfinite(self.gvmin)                      # groups no pair reaches: gain 0 at the box centre
+        ctr = 0.5 * (self.bounds[:, [0, 2]] + self.bounds[:, [1, 3]])
+        self.glo[none, :2] = self.ghi[none, :2] = ctr[none]
+        self.glo[none, 2], self.ghi[none, 2], self.gvmin[none] = 0.0, np.inf, 1e-3
+        for k in range(2):
+            self.glo[:, k] = np.maximum(self.glo[:, k], self.bounds[:, 2 * k])
+            self.ghi[:, k] = np.minimum(self.ghi[:, k], self.bounds[:, 2 * k + 1])
+        self.gvmin = np.maximum(self.gvmin, 1e-3)
+        self.shape = np.where(none[:, None], np.column_stack([ctr, (ctr ** 2).sum(1) + 1.0]),
+                              total[:, 1:] / np.maximum(total[:, :1], 1e-300))
+
+        # loss: K_b (monomial of b, m; monomial of any partner) truncated per group
+        Q, K, first = [], [], [0]
+        for b in range(G):
+            Mb = TL[b].transpose(1, 3, 0, 2).reshape(4 * J, G * J)     # (monomial b, m) x (c, monomial c)
+            u, sv, vt = np.linalg.svd(Mb, full_matrices=False)
+            r = _rank(sv ** 2, self.loss_tol) if sv[0] > 0.0 else 0
+            Q.append(np.einsum('kcj,cji->kci', vt[:r].reshape(r, G, J), Li).reshape(r, G * J))
+            K.append(np.einsum('jmk,ji->kmi', (u[:, :r] * sv[:r]).reshape(J, 4, r), Li[b]))
+            first.append(first[-1] + r)
+        self.Q, self.K, self.first = np.ascontiguousarray(np.vstack(Q).T), np.ascontiguousarray(np.concatenate(K)), np.array(first)
+
+        # gain
+        sc = np.tile(np.sqrt((T ** 2).reshape(-1, G, 4).mean((0, 1))), G)
+        T = T.reshape(G * J, G * J, 4 * G)
+        T /= sc
+        A, B, V = self._als(T)
+        V = self._refit(T, A, B, V, sc, Li, n_sigma, floor)
+        self.A, self.B = (np.einsum('gji,gjr->gir', Li, X.reshape(G, J, -1)).reshape(G * J, -1) for X in (A, B))
+        self.Vt = np.ascontiguousarray((V * sc[:, None]).T)
+
+    def _als(self, T):
+        """A, B, V with T ~ sum_r A_r B_r V_r, on the Tucker core of T."""
+        n, o = T.shape[1:]
+        nT = np.linalg.norm(T)
+        rows = self._split(n, 4 * self.threads)
+        S1 = sum(self.pool.map(lambda i: T[:, i].reshape(n, -1) @ T[:, i].reshape(n, -1).T, rows))
+        S3 = sum(self.pool.map(lambda i: T[i].reshape(-1, o).T @ T[i].reshape(-1, o), rows))
+        P1, P3 = (np.linalg.eigh(S) for S in (S1, S3))
+        P1, P3 = (v[:, ::-1][:, :_rank(np.maximum(w[::-1], 0.0), 1e-3)] for w, v in (P1, P3))
+        C = np.concatenate(list(self.pool.map(lambda i: np.matmul(P1.T, T[i] @ P3), rows)))      # (n, r1, r3)
+        r1, r3 = P1.shape[1], P3.shape[1]
+        C = (P1.T @ C.reshape(n, -1)).reshape(r1, r1, r3)
+        C = 0.5 * (C + C.transpose(1, 0, 2))
+        rng, R = np.random.default_rng(self._seed), self.rank
+        scale = np.linalg.norm(C, axis=(1, 2))[:, None]
+        A, B = (x / np.linalg.norm(x, axis=0) for x in (rng.standard_normal((2, r1, R)) * scale))
+        V = np.zeros((r3, R))
+        rows = self._split(r1, 2 * self.threads)
+
+        def solve(M, H, old, mu):
+            H = H + mu * H.diagonal().mean() * np.eye(R)
+            return np.linalg.solve(H, (M + mu * (H.diagonal().mean() / (1.0 + mu)) * old).T).T
+
+        def for_V(i):
+            return C[i].reshape(-1, r3).T @ (A[i][:, None] * B[None]).reshape(-1, R)
+
+        def for_side(X):
+            return np.concatenate(list(self.pool.map(
+                lambda i: ((C[i].reshape(-1, r3) @ V).reshape(i.size, r1, R) * X[None]).sum(1), rows)))
+
+        nC2, best, hist = (C ** 2).sum(), None, []
+        for it in range(self.n_iter):
+            mu = 1e-3 if it < 10 else 1e-5
+            MV, H = sum(self.pool.map(for_V, rows)), (A.T @ A) * (B.T @ B)
+            V = solve(MV, H, V, mu)
+            err = np.sqrt(max(nC2 - 2.0 * (MV * V).sum() + (H * (V.T @ V)).sum(), 0.0)) / nT
+            if not np.isfinite(err):
+                break
+            if best is None or err < best[0]:
+                best = err, A, B, V
+            hist.append(err)
+            if it > 60 and hist[-1] > 0.99 * hist[-21]:
+                break
+            A = solve(for_side(B), (B.T @ B) * (V.T @ V), A, mu)
+            B = solve(for_side(A), (A.T @ A) * (V.T @ V), B, mu)
+            a, b = np.linalg.norm(A, axis=0) + 1e-300, np.linalg.norm(B, axis=0) + 1e-300
+            A, B, V = A / a, B / b, V * a * b
+        self.tensor_error, A, B, V = best
+        return P1 @ A, P1 @ B, P3 @ V
+
+    def _refit(self, T, A, B, V, sc, Li, n_sigma, floor, ridge=1e-6, tail=1e-3):
+        """V by least squares on whole-cell rates over new mixtures, pulled to the ALS V. A group's
+        error is weighed by 1 / (its loss rate in f and M + tail x the cell's)."""
+        U = mixtures(self._states0, self._n_refit, self.bounds, np.random.default_rng(self._seed + 1), wmin=1e-6)
+        lam, ok = fit_cells_analytic(U, np.zeros_like(U), self.bounds, floor, n_sigma)
+        keep, self.rho_floor = self.rho_floor, floor
+        try:
+            st = self._states(U, lam, ok)
+        finally:
+            self.rho_floor = keep
+        n, o = T.shape[1:]
+
+        def gain(p):
+            return np.einsum('nkr,nk->nr', (p @ T.reshape(n, -1)).reshape(len(p), n, o), p)
+
+        H, Y, S = 0.0, 0.0, 0.0
+        for sign, (W, use) in zip((1.0, -1.0), st):
+            raw = self._phi_of(W, use)
+            p = np.einsum('gkj,ngj->ngk', Li, raw).reshape(len(U), n)
+            y = np.concatenate(list(self.pool.map(lambda i: gain(p[i]), self._split(len(U), max(self.threads, len(U) // 50)))))
+            loss = np.empty(raw.shape[:2] + (4,))
+            _loss(raw, raw.reshape(len(U), n) @ self.Q, self.first, self.K, loss)
+            H, Y, S = H + sign * (p @ A) * (p @ B), Y + sign * y, S + np.abs(loss[:, :, 0])
+        D = Y - H @ V.T
+        w = 1.0 / (S + tail * S.sum(1)[:, None])
+
+        def solve(g):
+            X = H * w[:, g, None]
+            h = 1.0 / np.sqrt((X ** 2).mean(0) + 1e-300)
+            X *= h
+            M = X.T @ X
+            r = slice(4 * g, 4 * g + 4)
+            return (np.linalg.solve(M + ridge * M.diagonal().mean() * np.eye(len(M)), X.T @ (D[:, r] * w[:, g, None])) * h[:, None]).T
+
+        V = V + np.concatenate(list(self.pool.map(solve, range(o // 4))))
+        err = (H @ V[::4].T - Y[:, ::4]) / np.maximum(np.abs(Y[:, ::4]).sum(1), 1e-300)[:, None]
+        self.noise = self.shape_noise * np.sqrt((err ** 2).mean(0))
+        return V
+
+    # -------------------------------------------------------- run time
+    def _block(self, U, lam, ok):
+        N, G = U.shape[:2]
+        gain, loss, dens = [], [], 0.0
+        for W, use in self._states(U, lam, ok):
+            phi = self._phi_of(W, use)
+            flat, x = phi.reshape(N, -1), np.empty((N, G, 4))
+            gain.append((flat @ self.A) * (flat @ self.B))
+            _loss(phi, flat @ self.Q, self.first, self.K, x)
+            loss.append(x)
+            dens = dens + phi[:, :, 0]
+        D, C = ((gain[0] - gain[1]) @ self.Vt).reshape(N, G, 4), np.empty((N, G, 4))
+        _realizable(D, loss[1], self.noise, self.shape, self.glo, self.ghi, self.gvmin, C)
+        C -= loss[0]
+        C -= C.sum(1)[:, None] * (dens / np.maximum(dens.sum(1), 1e-300)[:, None])[:, :, None]
+        r = np.zeros(U.shape)
+        r[:, :, _C4] = C
+        return r

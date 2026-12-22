@@ -116,3 +116,20 @@ def test_polynomial_pair_rates(linear_op):
         assert np.abs(k[c] - ref[c]).max() < 0.1 * np.abs(ref[c]).max()
     assert np.abs(k[2]).max() < 1e-7
     assert np.abs(k.sum(1)).max() < 1e-11
+
+
+def test_low_rank_pair_rates(linear_op):
+    """The low-rank gain: close to the pair-by-pair polynomial, exact at f = M, conservative."""
+    from src.collision_table.box_poly import BoxPolyRates
+    from src.collision_table.box_poly_lowrank import BoxPolyLowRankRates
+    full, states = linear_op.full, [(0.2, 0.0, 1.0), (0.0, 0.0, 1.0)]
+    kw = dict(degree=2, n_train=400, threads=4)
+    U = _mix(full.bounds, [((1.0, 0.5, 0.0, 1.2), (1.0, -0.3, 0.0, 0.9)), ((2.0, 0.0, 0.0, 1.0), (1.5, 0.4, 0.1, 1.0)),
+                           ((0.9, 0.2, 0.0, 1.0), (0.9, 0.2, 0.0, 1.0))])
+    lam, ok = fit_cells_analytic(U, np.zeros_like(U), full.bounds, 1e-5, 4.0)
+    op = BoxPolyLowRankRates(full, states, rank=200, n_refit=1000, **kw)
+    k, ref = op(U, lam, ok), BoxPolyRates(full, states, **kw)(U, lam, ok)
+    for c in (0, 1):
+        assert np.abs(k[c] - ref[c]).max() < 0.03 * np.abs(ref[c]).max()
+    assert np.abs(k[2]).max() < 1e-7
+    assert np.abs(k.sum(1)).max() < 1e-11

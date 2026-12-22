@@ -107,7 +107,8 @@ CONFIG = {
                 'linear': None,   # box_delta_* only: dict of BoxLinearRates options ({} = defaults) to use the
                                   # linearized rate in near-equilibrium cells; optional 'ref': (ux, uy, T)
                 'poly': None},    # box_delta_* only: dict of BoxPolyRates options ({} = defaults): per-pair polynomial
-                                  # rates fitted to the operator at startup; optional 'states': [(ux, uy, T), ...]
+                                  # rates fitted to the operator at startup; optional 'states': [(ux, uy, T), ...],
+                                  # 'rank': R for the low-rank gain (box_poly_lowrank)
         'ic_u': (0.3, -0.2),     # drift velocity for ic='drift'
         'ic_amp': 0.1,           # wave amplitude for ic='wave'
         'ic_k': (1, 1),          # wave numbers (in periods per box) for ic='wave'
@@ -445,7 +446,8 @@ def run(cfg=None, outdir=None, verbose=True, max_steps=0):
     elif collisions == 'box':
         slab = box_collisions(cfg, bounds)
         if hasattr(slab, 'degree'):
-            say(f'polynomial pair rates (degree {slab.degree}) built in {slab.build_time:.0f} s')
+            say(f'polynomial pair rates (degree {slab.degree}) built in {slab.build_time:.0f} s'
+                + (f'; {slab.summary}' if hasattr(slab, 'summary') else ''))
         elif hasattr(slab, 'build_time'):
             say(f'linearized box rate built in {slab.build_time:.0f} s about u ({slab.u0[0]:.3g}, {slab.u0[1]:.3g}), T {2*slab.T0:.3g}')
     n_steps = int(math.ceil(float(sp['t_end']) / dt))
@@ -618,11 +620,15 @@ def box_collisions(cfg, bounds):
             if o.get('linear') is not None:
                 raise ValueError('box.linear and box.poly exclude each other')
             from ..collision_table.box_poly import BoxPolyRates
+            from ..collision_table.box_poly_lowrank import BoxPolyLowRankRates
             opt = dict(o['poly'])
+            Rates = BoxPolyLowRankRates if opt.get('rank') else BoxPolyRates
+            if not opt.get('rank'):
+                opt.pop('rank', None)
             states = opt.pop('states', None) or states
             if not states:
                 raise ValueError("box.poly needs 'states': [(ux, uy, T), ...] without reservoirs or walls")
-            return BoxPolyRates(full, states, n_sigma=sp['n_sigma'], threads=o.get('threads'), **opt)
+            return Rates(full, states, n_sigma=sp['n_sigma'], threads=o.get('threads'), **opt)
         if o.get('linear') is None:
             return full
         from ..collision_table.box_linear import BoxLinearRates
@@ -663,7 +669,10 @@ def main(argv=None):
                     help='box_delta_* models: linearized rate in near-equilibrium cells, the full operator elsewhere')
     ap.add_argument('--box-poly', type=int, metavar='DEGREE',
                     help='box_delta_* models: per-pair polynomial rates of this degree, fitted at startup')
+    ap.add_argument('--box-poly-rank', type=int, metavar='R', help='--box-poly: low-rank gain of this rank (~G^2 cost)')
     a = ap.parse_args(argv)
+    if a.box_poly_rank and not a.box_poly:
+        ap.error('--box-poly-rank needs --box-poly')
     vx = [float(v) for v in a.vx_cuts.split(',')] if a.vx_cuts else None
     vy = [float(v) for v in a.vy_cuts.split(',')] if a.vy_cuts else []
     if a.shock:
@@ -690,7 +699,7 @@ def main(argv=None):
     if a.box_linear:
         sp['box']['linear'] = {}
     if a.box_poly:
-        sp['box']['poly'] = {'degree': a.box_poly}
+        sp['box']['poly'] = {'degree': a.box_poly, 'rank': a.box_poly_rank}
     if a.cells:
         cfg['PHYS_SPACE']['Nx'], cfg['PHYS_SPACE']['Ny'] = (int(v) for v in a.cells.split(','))
     if a.vx_cuts:

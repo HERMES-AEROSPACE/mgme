@@ -87,17 +87,17 @@ def _accumulate(sign, n, s, iu, ju, W, mid, half, par, var, out):
         out += np.dot(F, W[p])
 
 
-def mixtures(states, N, bounds, rng):
+def mixtures(states, N, bounds, rng, wmin=1e-3):
     """N random cells (unit density) of 1-3 Maxwellians: velocities over the box
     spanned by the flow's states plus a thermal margin, T from 0.7 min to 1.5 max.
-    states: rows (ux, uy, T), T the drivers' (twice the variance)."""
+    states: rows (ux, uy, T), T the drivers' (twice the variance); wmin: smallest relative density of the added ones."""
     st = np.asarray(states, float)
     pad = np.sqrt(st[:, 2].max() / 2.0)
     lo, hi = st[:, :2].min(0) - pad, st[:, :2].max(0) + pad
     lT = np.log([0.5 * 0.7 * st[:, 2].min(), 0.5 * 1.5 * st[:, 2].max()])
     U = np.zeros((N, len(bounds), 5))
     for k in range(3):
-        w = np.ones(N) if k == 0 else np.exp(rng.uniform(np.log(1e-3), 0.0, N)) * (1.0 if k == 1 else rng.random(N) < 0.5)
+        w = np.ones(N) if k == 0 else np.exp(rng.uniform(np.log(wmin), 0.0, N)) * (1.0 if k == 1 else rng.random(N) < 0.5)
         u = np.column_stack([rng.uniform(lo[0], hi[0], N), rng.uniform(lo[1], hi[1], N), np.zeros(N)])
         U += maxwellian_moments(w, u, np.exp(rng.uniform(*lT, N)), bounds)
     return U / U[..., 0].sum(1)[:, None, None]
@@ -120,7 +120,15 @@ class BoxPolyRates:
     # -------------------------------------------------------- training
     def _pair_labels(self, grp, pc, pb, pg):
         """Net rate (K, 4G) of the pairs at unit densities, from the full operator's plain pair rates."""
-        op, K, r = self.full, pc.size, np.arange(pc.size)
+        O, Lb, Lc, bad = self._pair_parts(grp, pc, pb, pg)
+        r = np.arange(pc.size)
+        O[r, pb] -= Lb
+        O[r, pg] -= Lc
+        return O.reshape(pc.size, -1), bad
+
+    def _pair_parts(self, grp, pc, pb, pg):
+        """Gain (K, G, 4) and the two parents' losses (K, 4) of the pairs at unit densities."""
+        op, K = self.full, pc.size
         Lb, Lc, EC = np.zeros((K, 4)), np.zeros((K, 4)), np.zeros((K, 2))
         X, CS = np.zeros((K, 13)), np.ones((K, 3))
         PX, PY = np.zeros((K, BF.NPAN + 1)), np.zeros((K, BF.NPAN + 1))
@@ -130,11 +138,8 @@ class BoxPolyRates:
         G, bad, corr = np.zeros((K, Kx, Ky, 4)), np.zeros(K, np.bool_), np.zeros((K, 2))
         BD._gains(ZH, ZZ, RH, RZ, op.s2H, op.s2Z, PX, PY, CS, Lb, Lc, EC, np.ones(K, np.bool_), op.xe, op.ye,
                   op.gx, op.gw, op.shift_max, op.dil_max, G, bad, corr)
-        O = G[:, op.ix, op.iy]
-        O[r, pb] -= Lb
-        O[r, pg] -= Lc
-        O *= op.sigma_hat * np.where(pb == pg, 0.5, 1.0)[:, None, None]
-        return O.reshape(K, -1), bad
+        h = op.sigma_hat * np.where(pb == pg, 0.5, 1.0)[:, None]
+        return G[:, op.ix, op.iy] * h[:, None], Lb * h, Lc * h, bad
 
     def _train(self, U, P, n_sigma, floor, chunk=60000):
         lam, ok = fit_cells_analytic(U, np.zeros_like(U), self.bounds, floor, n_sigma)
@@ -181,15 +186,19 @@ class BoxPolyRates:
             a = e
 
     # -------------------------------------------------------- run time
-    def _block(self, U, lam, ok):
+    def _states(self, U, lam, ok):
+        """(moments, groups that collide) of f and of its Maxwellian."""
         col = ok & (lam[:, :, 4] < -1e-12) & (U[:, :, 0] > self.rho_floor)
         n, u, T = cell_state(U)
         good = T > 0.0
         M = maxwellian_moments(n, u, np.where(good, T, 1.0), self.bounds)
         # groups that do not collide in f must not in M either, unless M itself fills them (as BoxDeltaRates)
         colM = (M[:, :, 0] > 1e-14 * n[:, None]) & (col | (M[:, :, 0] > self.rho_floor)) & good[:, None]
+        return (U, col & good[:, None]), (M, colM)
+
+    def _block(self, U, lam, ok):
         out = np.zeros((len(U), 4 * U.shape[1]))
-        for sign, V, use in ((1.0, U, col & good[:, None]), (-1.0, M, colM)):
+        for sign, (V, use) in zip((1.0, -1.0), self._states(U, lam, ok)):
             s = np.empty(U.shape[:2] + (3,))
             _features(V, use, s)
             _accumulate(sign, np.where(use, V[:, :, 0], 0.0), s, self.iu, self.ju, self.W, self.mid, self.half,
