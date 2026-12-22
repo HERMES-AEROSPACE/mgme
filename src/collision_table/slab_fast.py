@@ -384,14 +384,27 @@ def _prepare_cond(U, lam, ok, bounds, sup, lamS, okS, rho_floor, pair_thr, omega
             for y in range(x, Gn):
                 wsf += nn[x] * nn[y] * (0.5 if x == y else 1.0)
         # ---- exact fine losses, charged to super pairs
+        # The keep rule acts on the SUPER pair (either its f or its M weight passes
+        # pair_thr), and a kept super pair takes all of its fine pairs down to 1e-16 of
+        # its own weight. A per-fine-pair rule could keep a light fine M pair (on its f
+        # weight) while dropping the fine M pair that holds the super pair's M mass,
+        # leaving the row a loss target inconsistent with its gain shape (no tilt fits).
+        # The rule is the same for f and M, so at f = M the rows still match one for one.
         for x in range(Gn):
             for y in range(x, Gn):
                 h = 0.5 if x == y else 1.0
                 wf = nn[x] * nn[y] * h
                 wm = nM[x] * nM[y] * h if haveM else 0.0
-                if not (wf > pair_thr * wsf or wm > pair_thr * wsm):
-                    continue
                 s, t = sup[i, x], sup[i, y]
+                hs = 0.5 if s == t else 1.0
+                wSf_ = nS[s] * nS[t] * hs
+                wSm_ = nSM[s] * nSM[t] * hs if haveM else 0.0
+                if not (wSf_ > pair_thr * wsf or wSm_ > pair_thr * wsm):
+                    continue
+                if not (wf > 1e-16 * wSf_):
+                    wf = 0.0
+                if not (wm > 1e-16 * wSm_):
+                    wm = 0.0
                 if wf > 0.0:
                     lb, lc = _loss_core_1d(P[x], P[y], omega, glx, glw, tab)
                     for q in range(3):
@@ -530,6 +543,12 @@ def _gains(nodes, kn, X0s, ss, Lt, cell, gbs, gcs, ws, Lbs, Lcs, cuts_phys, omeg
         L0, L1, L2 = Lt[k, 0], Lt[k, 1], Lt[k, 2]
         al = 0.0; be = 0.0
         done = False
+        # numba raises on a float division by zero (no inf/NaN for the guard
+        # below to catch), so every denominator of the tilt is checked: a zero
+        # sends the row to the caller's exact-label redo via bad[k]
+        if not (L0 > 0.0):
+            bad[k] = True
+            continue
         if series:
             # e^(be u) = sum_j (be u)^j / j!: power moments once, then a scalar
             # Newton on be (al eliminated exactly: e^al = L0 / S0(be)).
@@ -551,8 +570,14 @@ def _gains(nodes, kn, X0s, ss, Lt, cell, gbs, gcs, ws, Lbs, Lcs, cuts_phys, omeg
                 for j in range(NJ + 1):
                     S0 += cj * M[j]; S1 += cj * M[j + 1]; S2 += cj * M[j + 2]
                     cj *= be / (j + 1)
+                if not (S0 * S0 > 0.0):            # S0 ~ 1e-170 on light tail pairs: S0^2 underflows
+                    ok_s = False
+                    break
                 fv = S1 / S0 - target
                 dfv = (S2 * S0 - S1 * S1) / (S0 * S0)
+                if dfv == 0.0:
+                    ok_s = False
+                    break
                 st1 = fv / dfv
                 be -= st1
                 if abs(be) * umax > guard:
@@ -566,6 +591,7 @@ def _gains(nodes, kn, X0s, ss, Lt, cell, gbs, gcs, ws, Lbs, Lcs, cuts_phys, omeg
                 for j in range(NJ + 1):
                     S0 += cj * M[j]
                     cj *= be / (j + 1)
+            if ok_s and S0 > 0.0:
                 al = math.log(L0 / S0)
                 iters[k] = it + 1
                 done = True
@@ -579,6 +605,9 @@ def _gains(nodes, kn, X0s, ss, Lt, cell, gbs, gcs, ws, Lbs, Lcs, cuts_phys, omeg
                 m0 += ev; m1 += ev * uu[i]; m2 += ev * uu[i] * uu[i]
             F0 = m0 - L0; F1 = m1 - L1
             det = m0 * m2 - m1 * m1
+            if det == 0.0:
+                al = math.nan                     # flagged bad below
+                break
             st0 = (m2 * F0 - m1 * F1) / det
             st1 = (m0 * F1 - m1 * F0) / det
             al -= st0; be -= st1
@@ -590,7 +619,7 @@ def _gains(nodes, kn, X0s, ss, Lt, cell, gbs, gcs, ws, Lbs, Lcs, cuts_phys, omeg
             d0[i] *= math.exp(al + be * uu[i])
             ev = d0[i] * wq[i]
             s2 += ev * uu[i] * uu[i]; st += ev * tt[i]
-        ga = (L2 - s2) / st
+        ga = (L2 - s2) / st if st != 0.0 else math.nan
         if not (ga > 0.0 and math.isfinite(ga) and math.isfinite(al) and math.isfinite(be)):
             bad[k] = True                         # redone with exact labels by the caller
             continue
