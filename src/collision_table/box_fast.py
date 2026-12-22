@@ -185,11 +185,17 @@ def pair_loss(gb, gc, p, glx, glw, tab, Lb, Lc, EC):
       vz'^2 |A|^2 -> Vz^2 |A|^2 + (2/3) Vz^2 r^2 + (1/3) r^2 |A|^2 + (2/15) r^4,
       vz'^2       -> Vz^2 + r^2/3,                       A = V_xy - c."""
     Tb, Tc = gb[6], gc[6]
-    S = Tb + Tc
     nx = np.empty((512, 6))
     ny = np.empty((512, 6))
     kx = _axis_nodes(gb[0], gb[1], gb[2], Tb, gc[0], gc[1], gc[2], Tc, glx, glw, nx)
     ky = _axis_nodes(gb[3], gb[4], gb[5], Tb, gc[3], gc[4], gc[5], Tc, glx, glw, ny)
+    _pair_loss_sum(Tb, Tc, p, tab, nx, kx, ny, ky, Lb, Lc, EC)
+
+
+@njit(cache=True)
+def _pair_loss_sum(Tb, Tc, p, tab, nx, kx, ny, ky, Lb, Lc, EC):
+    """pair_loss from the pair's axis nodes nx[:kx], ny[:ky] (_axis_nodes)."""
+    S = Tb + Tc
     Sp = S ** p
     cz = Tb * Tc / S
     ab2, ac2 = (Tb / S) ** 2 * S, (Tc / S) ** 2 * S
@@ -258,28 +264,32 @@ def _fixed_layout(e4, out):
         k += 4
 
 
+@njit(cache=True)
+def _pair_frame(gb, gc, X, PX, PY, CS):
+    """Network features (13), layouts and frame (cx, cy, sS) of one pair."""
+    sS = math.sqrt(gb[6] + gc[6])
+    cx = 0.5 * (min(gb[0], gc[0]) + max(gb[1], gc[1]))
+    cy = 0.5 * (min(gb[3], gc[3]) + max(gb[4], gc[4]))
+    nb = np.array([(gb[0] - cx) / sS, (gb[1] - cx) / sS, (gb[2] - cx) / sS,
+                   (gb[3] - cy) / sS, (gb[4] - cy) / sS, (gb[5] - cy) / sS])
+    nc = np.array([(gc[0] - cx) / sS, (gc[1] - cx) / sS, (gc[2] - cx) / sS,
+                   (gc[3] - cy) / sS, (gc[4] - cy) / sS, (gc[5] - cy) / sS])
+    X[0] = nb[0]; X[1] = nb[1]; X[2] = nc[0]; X[3] = nc[1]; X[4] = nb[2]; X[5] = nc[2]
+    X[6] = nb[3]; X[7] = nb[4]; X[8] = nc[3]; X[9] = nc[4]; X[10] = nb[5]; X[11] = nc[5]
+    X[12] = math.log(gb[6] / gc[6])
+    _fixed_layout(np.array([nb[0], nb[1], nc[0], nc[1]]), PX)
+    _fixed_layout(np.array([nb[3], nb[4], nc[3], nc[4]]), PY)
+    CS[0] = cx; CS[1] = cy; CS[2] = sS
+
+
 @njit(parallel=True, cache=True)
 def _prepare(pc, pb_, pg, grp, p, glx, glw, tab, Lb, Lc, EC, X, PX, PY, CS):
     """Per pair: losses, network features (13), layouts, frame (cx, cy, sS)."""
     for k in prange(pc.size):
         gb = grp[pc[k], pb_[k]]
         gc = grp[pc[k], pg[k]]
-        lb = np.empty(4); lc = np.empty(4); ec = np.empty(2)
-        pair_loss(gb, gc, p, glx, glw, tab, lb, lc, ec)
-        Lb[k] = lb; Lc[k] = lc; EC[k] = ec
-        sS = math.sqrt(gb[6] + gc[6])
-        cx = 0.5 * (min(gb[0], gc[0]) + max(gb[1], gc[1]))
-        cy = 0.5 * (min(gb[3], gc[3]) + max(gb[4], gc[4]))
-        nb = np.array([(gb[0] - cx) / sS, (gb[1] - cx) / sS, (gb[2] - cx) / sS,
-                       (gb[3] - cy) / sS, (gb[4] - cy) / sS, (gb[5] - cy) / sS])
-        nc = np.array([(gc[0] - cx) / sS, (gc[1] - cx) / sS, (gc[2] - cx) / sS,
-                       (gc[3] - cy) / sS, (gc[4] - cy) / sS, (gc[5] - cy) / sS])
-        X[k, 0] = nb[0]; X[k, 1] = nb[1]; X[k, 2] = nc[0]; X[k, 3] = nc[1]; X[k, 4] = nb[2]; X[k, 5] = nc[2]
-        X[k, 6] = nb[3]; X[k, 7] = nb[4]; X[k, 8] = nc[3]; X[k, 9] = nc[4]; X[k, 10] = nb[5]; X[k, 11] = nc[5]
-        X[k, 12] = math.log(gb[6] / gc[6])
-        _fixed_layout(np.array([nb[0], nb[1], nc[0], nc[1]]), PX[k])
-        _fixed_layout(np.array([nb[3], nb[4], nc[3], nc[4]]), PY[k])
-        CS[k, 0] = cx; CS[k, 1] = cy; CS[k, 2] = sS
+        pair_loss(gb, gc, p, glx, glw, tab, Lb[k], Lc[k], EC[k])
+        _pair_frame(gb, gc, X[k], PX[k], PY[k], CS[k])
 
 
 # ------------------------------------------------------------ gains
