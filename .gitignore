@@ -51,6 +51,7 @@ newton_benchmark_results/
 # Docs & notes (LaTeX sources/build products, markdown notes) kept locally only
 docs/
 *.md
+!/EXPERIMENTS.md
 
 # Loose analysis / plotting scripts at the repo root (scratch tooling).
 # Anchored to root so the src/ package and tests/ are unaffected; keep setup.py.
