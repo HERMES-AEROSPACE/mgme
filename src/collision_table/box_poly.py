@@ -3,7 +3,7 @@ the box Delta operator (box_delta.BoxDeltaRates) at construction.
 
 For a pair of groups (b, c) with fixed boxes, the net rate at unit densities
 depends only on the two groups' shapes. Here it is a polynomial in six bounded
-features (mean vx, mean vy, log variance of each group) whose values are the
+features (mean vx, mean vy, thermal speed of each group) whose values are the
 rates of (n, px, py, e) in every group of the partition, times n_b n_c. The
 receivers are fixed, so there is no landing density and no gain integral.
 
@@ -15,7 +15,8 @@ mixtures of Maxwellians covering the velocities and temperatures the flow can
 reach, not on a trajectory. Every training sample conserves (n, px, py, e) and
 least squares preserves linear constraints, so the fit conserves them too.
 
-Features outside the training range are clamped to it.
+Features outside the training range are clamped to it. The thermal speed is the square root of the
+variance per velocity component: the losses are far smoother in it than in the log of the variance.
 """
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -71,7 +72,7 @@ def monomials(degree):
 
 @njit(cache=True, nogil=True)
 def _features(U, use, s):
-    """s (N, G, 3) = mean vx, mean vy, log variance of each used group."""
+    """s (N, G, 3) = mean vx, mean vy, thermal speed sqrt(variance) of each used group."""
     for c in range(U.shape[0]):
         for g in range(U.shape[1]):
             s[c, g] = 0.0
@@ -79,7 +80,7 @@ def _features(U, use, s):
                 n = U[c, g, 0]
                 a, b, w = U[c, g, 1] / n, U[c, g, 2] / n, U[c, g, 3] / n
                 th = (U[c, g, 4] / n - a * a - b * b - w * w) / 3.0
-                s[c, g, 0] = a; s[c, g, 1] = b; s[c, g, 2] = np.log(max(th, 1e-12))
+                s[c, g, 0] = a; s[c, g, 1] = b; s[c, g, 2] = np.sqrt(max(th, 1e-12))
 
 
 @njit(cache=True, nogil=True)

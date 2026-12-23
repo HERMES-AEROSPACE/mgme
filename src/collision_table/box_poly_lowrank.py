@@ -86,14 +86,14 @@ def _loss_beyond_range(W, use, mid, half, bounds, L):
             n = W[i, g, 0]
             s[0], s[1], w = W[i, g, 1] / n, W[i, g, 2] / n, W[i, g, 3] / n
             V = W[i, g, 4] / n - s[0] * s[0] - s[1] * s[1] - w * w
-            s[2] = np.log(max(V / 3.0, 1e-12))
+            s[2] = np.sqrt(max(V / 3.0, 1e-12))
             inside = True
             for k in range(3):
                 c[k] = min(mid[g, k] + half[g, k], max(mid[g, k] - half[g, k], s[k]))
                 inside = inside and abs(s[k] - c[k]) <= 1e-12 * (1.0 + abs(c[k]))
             if inside:
                 continue
-            Vc = 3.0 * np.exp(c[2])
+            Vc = 3.0 * c[2] * c[2]
             r = min(1.0, max(V, 0.0) / Vc)
             dV = L[i, g, 3] / L[i, g, 0] - Vc
             e = V

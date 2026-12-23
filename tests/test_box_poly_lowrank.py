@@ -76,7 +76,7 @@ def _fitted_loss(a, b, V, n=2.0, nu=5.0):
 def test_loss_beyond_the_fitted_range_keeps_a_group_realizable():
     """Range: vx 0.1..0.9, vy 0.1..0.9, V 0.3..3 in the box [0, 1]^2. A loss evaluated at the clamped
     features takes the group's own energy and cannot push its mean through a wall."""
-    lv = np.log([0.1, 1.0])
+    lv = np.sqrt([0.1, 1.0])
     mid, half = np.array([[0.5, 0.5, lv.mean()]]), np.array([[0.4, 0.4, 0.5 * np.ptp(lv)]])
     box, use = np.array([[0.0, 1.0, 0.0, 1.0, -6.0, 6.0]]), np.ones((1, 1), bool)
     U, L = _one_group(0.5, 0.5, 1.0), _fitted_loss(0.5, 0.5, 1.0)
