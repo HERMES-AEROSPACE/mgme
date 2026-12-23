@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from src.physics.maxent import analytic_moments_hessian, solve_group_newton_analytic
-from src.physics.maxent_batch import fit_cells_analytic, _solve5
+from src.physics.maxent_batch import fit_cells_analytic, fit_cells_threaded, _solve5
 from src.physics.grid import clipped_sample_window, sample_nodes
 from src.shock_helper import generate_regular_samples
 
@@ -107,6 +107,17 @@ def test_sample_grids_from_fit():
             np.testing.assert_allclose(w[s], w_ref, rtol=1e-12, atol=0.0)
             assert np.isclose(w[s].sum(), U[i, g, 0], rtol=1e-12)
             assert nv[g] > 0
+
+
+def test_threaded_fit_is_bit_identical():
+    from concurrent.futures import ThreadPoolExecutor
+    U = _states(seed=2, n_cells=23)
+    ref = fit_cells_analytic(U, np.zeros_like(U), BOUNDS, RHO_FLOOR, N_SIGMA)
+    with ThreadPoolExecutor(3) as pool:
+        for blocks in (1, 4, 40):                    # 40: more blocks than cells
+            out = fit_cells_threaded(U, np.zeros_like(U), BOUNDS, RHO_FLOOR, N_SIGMA, pool, blocks)
+            for a, b in zip(ref, out):
+                np.testing.assert_array_equal(a, b)
 
 
 def test_solve5_matches_numpy():

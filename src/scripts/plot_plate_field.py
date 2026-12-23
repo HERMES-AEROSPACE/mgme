@@ -47,10 +47,11 @@ def main(argv=None):
     plt.rcParams.update({'font.size': 9, 'mathtext.fontset': 'cm', 'pdf.fonttype': 42})
     fig, ax = plt.subplots(figsize=(7.2, 3.9), layout='constrained')
     m = ax.pcolormesh(x, y, dp.T, cmap=a.cmap, vmin=lim[0], vmax=lim[1])
-    ax.add_patch(Rectangle((0, -0.05), 1, 0.05, fc='#222222', ec='none', clip_on=False, zorder=3))
-    ax.text(0.5, -0.09, 'plate', ha='center', va='top', color='#222222')
-    ax.annotate('', (x[0] + 0.55, 1.82), (x[0] + 0.12, 1.82), arrowprops=dict(arrowstyle='-|>', color='#222222'))
-    ax.text(x[0] + 0.6, 1.82, r'$u_\infty$', va='center')
+    ax.add_patch(Rectangle((0, -0.0125 * y[-1]), 1, 0.0125 * y[-1], fc='#222222', ec='none', clip_on=False, zorder=3))
+    ax.text(0.5, -0.0225 * y[-1], 'plate', ha='center', va='top', color='#222222')
+    ya, w = 0.91 * y[-1], x[-1] - x[0]
+    ax.annotate('', (x[0] + 0.14 * w, ya), (x[0] + 0.03 * w, ya), arrowprops=dict(arrowstyle='-|>', color='#222222'))
+    ax.text(x[0] + 0.15 * w, ya, r'$u_\infty$', va='center')
     ax.set(aspect='equal', xlabel='$x/L$', ylabel='$y/L$', xlim=(x[0], x[-1]), ylim=(0, y[-1]))
     ax.set_xticks([v for v in np.arange(-20, 21) * 0.5 if x[0] - 1e-9 <= v <= x[-1] + 1e-9 and v != 0.5])   # 0.5: 'plate' label
     name = f"MC, {c['SIMULATION_PARAMS']['n_coll']:,} collisions per cell" if c['SIMULATION_PARAMS']['collisions'] == 'mc' \

@@ -122,3 +122,14 @@ def test_held_collision_rates_conserve_and_are_refused_when_too_long():
     c['SIMULATION_PARAMS']['coll_every'] = 1000
     with pytest.raises(ValueError):
         run(c, verbose=False)
+
+
+def test_supersonic_plate_preset():
+    from src.drivers.boltzmann_2d import plate_config
+    c = plate_config(3.0, 0.05)
+    sp, pt = c['SIMULATION_PARAMS'], c['PARTITION']
+    assert (len(pt['vx_cuts']) + 1) * (len(pt['vy_cuts']) + 1) == 36
+    assert (c['PHYS_SPACE']['Nx'], c['PHYS_SPACE']['Ny']) == (108, 60)
+    assert sp['cfl'] == 1.0 and sp['coll_every'] == 3
+    with pytest.raises(ValueError):
+        plate_config(5.0, 0.05)                      # the velocity groups are tuned for Mach 2.5 to 3.5

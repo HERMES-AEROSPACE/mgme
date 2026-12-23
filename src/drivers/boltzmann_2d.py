@@ -4,6 +4,7 @@
     python -m src.drivers.boltzmann_2d --shock 3 --collisions slab --t-end 50
     python -m src.drivers.boltzmann_2d --shock 3 --angle 45 --vx-cuts=-2,0,1,2.5,4 --vy-cuts=-2,0,1,2.5,4 --collisions cubic --outdir simulation_data_2d/oblique
     python -m src.drivers.boltzmann_2d --plate 0.2 --kn 0.1 --outdir simulation_data_2d/plate
+    python -m src.drivers.boltzmann_2d --plate 3 --kn 0.05 --collisions cubic --outdir simulation_data_2d/plate_Ma3
 
 Physical space is (x, y), with Nx x Ny cells. Velocity space is a fixed
 partition of vx x vy cuts (every group spans the whole vz range); a cut at
@@ -25,8 +26,9 @@ symmetry plane) elsewhere, and needs vy cuts symmetric about 0.
 The flat plate (--plate MACH --kn KN, plate_config): a plate of zero thickness
 and length L at zero incidence, upper half only. The bottom edge is the
 symmetry line, diffuse on 0 < x < L; the other three edges are kinetic with
-the freestream reservoir, which suits subsonic flow (each edge takes from
-outside only the groups that enter through it).
+the freestream reservoir, each edge taking from outside only the groups that enter
+through it. Ma 3 (python -m src.drivers.boltzmann_2d --plate 3 --kn 0.05
+--collisions cubic) gives a leading-edge shock.
 
 The extruded 1-D shock (--shock MACH, shock_config): the production 1-D
 setup of config_1d (states, units, cosine-ramp IC, partition, dt) on Nx =
@@ -39,7 +41,7 @@ same shock is tilted, normal (cos phi, sin phi), on a shifted-periodic strip:
 the first genuinely 2-D test (needs a vy = 0 cut, and 'mc' or 'cubic' collisions).
 
 Each step:
-  1. maxent fit of every (cell, group) (fit_cells_analytic),
+  1. maxent fit of every (cell, group) (fit_cells_threaded),
   2. collision rates: collide() per cell ('mc'), or a deterministic operator,
   3. analytic group fluxes in x and y (transport_2d.group_fluxes),
   4. periodic ghosts, per-group upwind divergence with minmod reconstruction,
@@ -64,6 +66,7 @@ import json
 import math
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from joblib import Parallel, delayed, parallel_backend
@@ -71,7 +74,7 @@ from numba import types
 from scipy import special
 
 from ..physics.collide import collide
-from ..physics.maxent_batch import fit_cells_analytic
+from ..physics.maxent_batch import fit_cells_threaded
 from ..shock_helper import generate_regular_samples
 from ..transport_2d import divergence, fill_ghosts, group_fluxes, maxwellian_lam, upwind_signs
 from ..wall_2d import WallY
@@ -93,7 +96,8 @@ CONFIG = {
         'n_coll': 10000,
         'n_fine': 30,
         'n_sigma': 4.0,
-        'cfl': 0.5,              # dt = cfl * min(1/nu, 1/(vx_max/dx + vy_max/dy))
+        'cfl': 0.5,              # dt = min(cfl / (vx_max/dx + vy_max/dy), 0.5/nu). The speeds are the box edges, which
+                                 # hold almost no gas: 1.0 is clean for the Ma 3 plate, 1.5 drives its fast groups negative
         'dt': None,              # fixed dt instead of the cfl rule (shock_config sets the 1-D driver's)
         't_end': 1.0,
         'theta': 1.0,            # minmod limiter
@@ -111,7 +115,11 @@ CONFIG = {
         'ic_k': (1, 1),          # wave numbers (in periods per box) for ic='wave'
         'output_every': 10,
         'coll_every': 1,         # recompute the collision rates every this many steps and hold them in between
-                                 # (euler only). The steady state is unchanged; needs coll_every dt nu << 1
+                                 # (euler only). The steady state is unchanged; needs coll_every dt nu << 1,
+                                 # and dt times it below the time a fast group takes to cross a few cells: at cfl 1
+                                 # the Ma 3 plate is clean up to 4 steps and blows up at 9
+        'fit_threads': 16,       # of the maxent fit
+        'fit_retry': 3,          # a group whose fit failed is tried again every this many steps (1: every step)
         't_avg': None,           # accumulate time averages of U and of the wall fluxes from this time on
         'n_jobs': 32,
         'seed': None,            # seeds numba's RNG in every worker (reproducible MC)
@@ -216,18 +224,37 @@ def shock_config(mach=None, vx_cuts=None, vy_cuts=(), Ny=1, dy=None, angle=0.0, 
     return cfg
 
 
-def plate_config(mach=0.2, kn=0.1, T_w=1.0, cells_per_L=20, upstream=1.5, downstream=1.5, height=2.0,
-                 vx_cuts=(-1.0, 0.0, 1.0), vy_cuts=(-1.0, 0.0, 1.0), vmax=4.5, omega=0.7, alpha=1.0, t_end=None):
-    """Subsonic flow over a flat plate at zero incidence, upper half domain.
+# plate_config's defaults. 'supersonic' was set up and checked against DSMC at Ma 3, Kn 0.05
+PLATE_PRESETS = {
+    'subsonic': dict(cells_per_L=20, upstream=1.5, downstream=1.5, height=2.0, vx_cuts=(-1.0, 0.0, 1.0),
+                     vy_cuts=(-1.0, 0.0, 1.0), box=((-4.5, 4.5), (-4.5, 4.5), (-4.5, 4.5))),
+    'supersonic': dict(cells_per_L=60, upstream=0.3, downstream=0.5, height=1.0, vx_cuts=(-1.5, 0.0, 1.2, 2.7, 4.2),
+                       vy_cuts=(-2.2, -1.0, 0.0, 1.0, 2.2), box=((-6.5, 7.5), (-6.5, 6.5), (-6.5, 6.5))),
+}
+
+
+def plate_config(mach=0.2, kn=0.1, T_w=1.0, cells_per_L=None, upstream=None, downstream=None, height=None,
+                 vx_cuts=None, vy_cuts=None, box=None, omega=0.7, alpha=1.0, t_end=None):
+    """Flow over a flat plate at zero incidence, upper half domain.
 
     Freestream n = 1, T = 1, u = mach * a with a = sqrt(5/6) (this code's
     units); plate length L = lambda / kn with lambda = 1/sqrt(2) the
     freestream VHS mean free path in lambda_ref. The plate is 0 < x < L on
     y = 0; upstream, downstream and height are the margins in units of L.
     downstream=0 runs the plate into the outlet. Square cells, L /
-    cells_per_L. t_end default: 3 flow-through times of the plate plus the
-    viscous time over its length, L^2 / nu_visc.
+    cells_per_L. Arguments left None come from PLATE_PRESETS (the supersonic
+    velocity partition is for Mach numbers near 3: give cuts and box for
+    others). t_end default: subsonic, 3 flow-through times of the plate plus the
+    viscous time over its length, L^2 / nu_visc; supersonic, 6.2 flow-through times.
     """
+    fast = mach > 1.0
+    if fast and abs(mach - 3.0) > 0.5 and (vx_cuts is None or vy_cuts is None or box is None):
+        raise ValueError('the supersonic partition is for Ma 2.5 to 3.5: give vx_cuts, vy_cuts and box')
+    pre = PLATE_PRESETS['supersonic' if fast else 'subsonic']
+    given = dict(cells_per_L=cells_per_L, upstream=upstream, downstream=downstream, height=height,
+                 vx_cuts=vx_cuts, vy_cuts=vy_cuts, box=box)
+    cells_per_L, upstream, downstream, height, vx_cuts, vy_cuts, box = (
+        pre[k] if v is None else v for k, v in given.items())
     L = 1.0 / (math.sqrt(2.0) * kn)
     u = mach * math.sqrt(5.0 / 6.0)
     h = L / int(cells_per_L)
@@ -236,7 +263,7 @@ def plate_config(mach=0.2, kn=0.1, T_w=1.0, cells_per_L=20, upstream=1.5, downst
     cfg = default_config()
     cfg['GAS'].update(n0=1.0, T0=1.0, omega=float(omega), alpha=1.0)
     cfg['PHYS_SPACE'].update(Nx=Nx, Ny=Ny, Lx=Nx * h, Ly=Ny * h, x0=-n_up * h, y0=0.0)
-    cfg['VELOCITY_SPACE'].update({k: (-float(vmax), float(vmax)) for k in ('cx_range', 'cy_range', 'cz_range')})
+    cfg['VELOCITY_SPACE'].update(zip(('cx_range', 'cy_range', 'cz_range'), box))
     cfg['PARTITION'].update(vx_cuts=list(vx_cuts), vy_cuts=list(vy_cuts))
     cfg['BC'].update(x='kinetic', y=['wall', 'kinetic'], y_shift=0)
     free = (1.0, (u, 0.0, 0.0), 1.0)
@@ -244,9 +271,14 @@ def plate_config(mach=0.2, kn=0.1, T_w=1.0, cells_per_L=20, upstream=1.5, downst
     cfg['WALLS'] = {'y-': dict(T_w=float(T_w), u_w=0.0, alpha=float(alpha), x_range=(0.0, L))}
     if t_end is None:
         visc = 0.5 * (2.0 / math.sqrt(math.pi)) / math.sqrt(2.0)          # ~ c_bar lambda / 2
-        t_end = 3.0 * L / u + L * L / visc
-    cfg['SIMULATION_PARAMS'].update(ic='drift', ic_u=(u, 0.0), t_end=float(t_end), t_avg=0.6 * float(t_end),
+        t_end = 6.2 * L / u if fast else 3.0 * L / u + L * L / visc
+    cfg['SIMULATION_PARAMS'].update(ic='drift', ic_u=(u, 0.0), t_end=float(t_end), t_avg=(0.8 if fast else 0.6) * float(t_end),
                                     output_every=100)
+    if fast:
+        T_max = 0.56 * (1.0 + mach ** 2 / 3.0)       # hottest gas: 2.3 at Ma 3, against a stagnation temperature of 4
+        cfg['SIMULATION_PARAMS'].update(cfl=1.0, coll_every=3)
+        cfg['SIMULATION_PARAMS']['cubic'].update(threads=16, states=[(u, 0.0, 1.0), (0.0, 0.0, float(T_w)),
+                                                                     (0.5 * u, 0.0, T_max), (0.0, 0.0, T_max)])
     cfg['PLATE'] = dict(mach=float(mach), kn=float(kn), L=L, u=u, T_w=float(T_w))
     return cfg
 
@@ -434,7 +466,9 @@ def run(cfg=None, outdir=None, verbose=True, max_steps=0):
     collisions = sp['collisions']
     if collisions not in ('mc', 'cubic', 'slab', 'off'):
         raise ValueError(f"collisions must be 'mc', 'cubic', 'slab' or 'off', not {collisions!r}")
-    dt = sp['cfl'] * (dt_conv if collisions == 'off' else min(dt_conv, 1.0 / nu_max))
+    dt = sp['cfl'] * dt_conv
+    if collisions != 'off':
+        dt = min(dt, 0.5 / nu_max)
     if sp.get('dt'):
         dt = float(sp['dt'])
     rates = None
@@ -480,10 +514,21 @@ def run(cfg=None, outdir=None, verbose=True, max_steps=0):
     if coll_every * dt > 0.5 / nu_max and collisions != 'off':
         raise ValueError(f'coll_every dt = {coll_every*dt:.3g} exceeds half a collision time (1/nu = {1/nu_max:.3g})')
 
+    fit_threads, retry = int(sp.get('fit_threads') or 1), int(sp.get('fit_retry') or 1)
+    pool = ThreadPoolExecutor(fit_threads)
+    failed = np.zeros((Nx * Ny, G), bool)       # groups above the density floor whose last fit failed
+    turn = np.arange(Nx * Ny * G).reshape(Nx * Ny, G) % retry
+
     def rhs(U, step, lam_prev):
         """dU/dt (Nx, Ny, G, 5), plus this stage's fit (warm start, diagnostics)."""
         Uf = U.reshape(Nx * Ny, G, 5)
-        lam, ok = fit_cells_analytic(Uf, lam_prev, bounds, sp['rho_floor'], sp['n_sigma'])
+        wait = failed & (turn != step % retry)
+        V = Uf
+        if wait.any():                          # zero density: not fitted this time, ok False as before
+            V = Uf.copy()
+            V[wait, 0] = 0.0
+        lam, ok = fit_cells_threaded(V, lam_prev, bounds, sp['rho_floor'], sp['n_sigma'], pool, 2 * fit_threads)
+        failed[:] = ~ok & (Uf[:, :, 0] > sp['rho_floor'])
         if collisions != 'off' and coll_every > 1 and (step - 1) % coll_every and 'coll' in last_rhs:
             k = last_rhs['coll'].reshape(Uf.shape)
         elif collisions == 'mc':

@@ -1,7 +1,8 @@
-"""Batched, compiled analytic-moment maxent fit for the 1-D shock.
+"""Batched, compiled analytic-moment maxent fit for the 1-D and 2-D solvers.
 
 `fit_cells_analytic` solves the continuous-moment maxent dual for EVERY
-(cell, group) of a step in one numba call. It is the same algorithm as
+(cell, group) of a step in one numba call; `fit_cells_threaded` (the 2-D solver) splits the cells over
+threads. It is the same algorithm as
 `maxent.solve_group_newton_analytic` (same warm-start recalibration, same
 Newton + backtracking line search, same relative tol / accept_floor), preceded
 by the pre-fit gates (`_fittable`). It returns lam with the CONTINUOUS lam[0]
@@ -27,7 +28,7 @@ import numpy as np
 from numba import njit
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _axis_raw(lo, hi, w, beta, out):
     """out[k] = Integral_lo^hi v^k exp(-beta (v-w)^2) dv, k=0..4.
     Same recursion as maxent._axis_raw_integrals."""
@@ -50,7 +51,7 @@ def _axis_raw(lo, hi, w, beta, out):
     out[4] = J4 + 4.0 * w * J3 + 6.0 * w2 * J2 + 4.0 * w3 * J1 + w2 * w2 * J0
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _moments(lam, bd, m, H, Ix, Iy, Iz, want_H):
     """Continuous moments m (and, if want_H, the dual Hessian H) of
     exp(lam.phi) over box bd. Mirrors maxent.analytic_moments_hessian."""
@@ -88,7 +89,7 @@ def _moments(lam, bd, m, H, Ix, Iy, Iz, want_H):
             H[j, k] = H[k, j]
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _solve5(H, g, x, LU, piv):
     """x = H^-1 g by LU with partial pivoting (in place, no allocation).
     Returns False on an exactly zero pivot, which is when np.linalg.solve
@@ -128,7 +129,7 @@ def _solve5(H, g, x, LU, piv):
     return True
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _scaled_res(g, U):
     """max_j |g_j| / scale_j  (maxent.residual_scale); +inf if U unrealizable."""
     n = U[0]
@@ -150,7 +151,7 @@ def _scaled_res(g, U):
     return r
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _seed(U, bd, lam, m, H, Ix, Iy, Iz):
     """maxent._maxwellian_seed: untruncated Maxwellian, lam[0] by continuous norm."""
     n = U[0]
@@ -166,7 +167,7 @@ def _seed(U, bd, lam, m, H, Ix, Iy, Iz):
     lam[0] += math.log(n) - math.log(m[0])
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def newton_analytic(U, lam_in, bd, lam, max_iter, tol, accept_floor):
     """Compiled solve_group_newton_analytic. Writes the result into `lam`
     (continuous lam[0] calibration); returns success."""
@@ -242,7 +243,7 @@ def newton_analytic(U, lam_in, bd, lam, max_iter, tol, accept_floor):
     return rel < tol or rel < accept_floor
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _fittable(U, bd, rho_floor, n_sigma):
     """The gates a group must pass before it is fitted:
     density floor, realizability discriminant, mean inside the box, and a
@@ -266,7 +267,7 @@ def _fittable(U, bd, rho_floor, n_sigma):
     return True
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def fit_cells_analytic(U, lam_prev, bounds, rho_floor, n_sigma,
                        max_iter=50, tol=1e-10, accept_floor=1e-4):
     """Fit every (cell, group) at once.
@@ -291,6 +292,13 @@ def fit_cells_analytic(U, lam_prev, bounds, rho_floor, n_sigma,
             else:
                 lam[i, gi, :] = 0.0
     return lam, ok
+
+
+def fit_cells_threaded(U, lam_prev, bounds, rho_floor, n_sigma, pool, blocks):
+    """fit_cells_analytic over blocks of cells in a thread pool: same result, bit for bit."""
+    ix = [(i[0], i[-1] + 1) for i in np.array_split(np.arange(len(U)), blocks) if i.size]
+    out = list(pool.map(lambda i: fit_cells_analytic(U[i[0]:i[1]], lam_prev[i[0]:i[1]], bounds, rho_floor, n_sigma), ix))
+    return np.concatenate([o[0] for o in out]), np.concatenate([o[1] for o in out])
 
 
 @njit(cache=True)

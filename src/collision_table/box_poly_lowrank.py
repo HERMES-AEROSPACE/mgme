@@ -15,9 +15,10 @@ groups in proportion to their density.
 The gain's error is small against the cell but not against a nearly empty group,
 so the gain is kept realizable: C = R[gain_f - (gain_M - loss_M)] - loss_f, with R
 the projection onto moments a gain can have (density >= 0, mean velocity and
-energy per particle within the range of the pair gains, positive variance). Where
-the gain is not above the low-rank error, R also draws its mean velocity and energy
-per particle to those of loss_M. R leaves loss_M alone: C is still zero at f = M.
+energy per particle within the range of the pair gains, positive variance). R leaves
+loss_M alone: C is still zero at f = M. Groups holding a tiny share of the cell in both
+f and M do not use the low-rank rate: they relax to M at M's own collision frequency,
+C = nu (M - f), blended in over a band of density shares (see _relax_small).
 
 A, B, V come from alternating least squares on the gain tensor in coordinates
 where each group's phi has unit second moment over the training mixtures; V is
@@ -65,27 +66,56 @@ def _loss(phi, fields, first, K, out):
 
 
 @njit(cache=True, nogil=True)
-def _realizable(D, LM, noise, shape, lo, hi, vmin, out):
+def _realizable(D, LM, lo, hi, vmin, out):
     """Gain out (N, G, 4) = LM + D made realizable: density >= 0, q = (px, py, e) / n in
-    [lo, hi] (G, 3), variance >= vmin (G,). Where the density is not well above the
-    low-rank error, noise (G,) x the cell's |D|, q is drawn to that of LM (to shape (G, 3)
-    if LM is empty)."""
+    [lo, hi] (G, 3), variance >= vmin (G,)."""
     q = np.empty(3)
     for c in range(D.shape[0]):
-        tot = 0.0
-        for k in range(D.shape[1]):
-            tot += abs(D[c, k, 0])
         for k in range(D.shape[1]):
             d = LM[c, k, 0] + D[c, k, 0]
             if d <= 0.0:
                 out[c, k] = 0.0
                 continue
-            a = d * d / (d * d + (noise[k] * tot) ** 2)
             for m in range(3):
-                r = LM[c, k, m + 1] / LM[c, k, 0] if LM[c, k, 0] > 0.0 else shape[k, m]
-                q[m] = min(hi[k, m], max(lo[k, m], r + a * ((LM[c, k, m + 1] + D[c, k, m + 1]) / d - r)))
+                q[m] = min(hi[k, m], max(lo[k, m], (LM[c, k, m + 1] + D[c, k, m + 1]) / d))
             out[c, k, 0], out[c, k, 1], out[c, k, 2] = d, d * q[0], d * q[1]
             out[c, k, 3] = d * max(q[2], q[0] * q[0] + q[1] * q[1] + vmin[k])
+
+
+@njit(cache=True, nogil=True)
+def _relax_small(U, M, LM, share, C):
+    """Blend the rates C (N, G, 4) of small groups into nu (M - U), then conserve.
+
+    With x = max(density in f, in M) / cell density, the weight of C is a smoothstep in log x
+    from 0 at share[0] to 1 at share[1]. nu = M's loss rate of the group, or the cell's mean if M
+    does not collide there. What the cell's total lacks goes to the groups by weight x density."""
+    G = U.shape[1]
+    idx = (0, 1, 2, 4)
+    w = np.empty(G)
+    for c in range(U.shape[0]):
+        n = loss = 0.0
+        for g in range(G):
+            n += U[c, g, 0]
+            loss += LM[c, g, 0]
+        if not n > 0.0:
+            continue
+        tot = 0.0
+        for g in range(G):
+            x = max(U[c, g, 0], M[c, g, 0]) / n
+            t = 0.0 if x <= share[0] else min(1.0, np.log(x / share[0]) / np.log(share[1] / share[0]))
+            t = t * t * (3.0 - 2.0 * t)
+            if t < 1.0:
+                nu = LM[c, g, 0] / M[c, g, 0] if LM[c, g, 0] > 0.0 else loss / n
+                for m in range(4):
+                    C[c, g, m] = t * C[c, g, m] + (1.0 - t) * nu * (M[c, g, idx[m]] - U[c, g, idx[m]])
+            w[g] = t * max(U[c, g, 0], 0.0)
+            tot += w[g]
+        for m in range(4):
+            s = 0.0
+            for g in range(G):
+                s += C[c, g, m]
+            for g in range(G):
+                C[c, g, m] -= s * w[g] / tot
 
 
 def _rank(w, tol):
@@ -97,11 +127,11 @@ def _rank(w, tol):
 class BoxPolyLowRankRates(BoxPolyRates):
     """Collision rates (N, G, 5), called as BoxDeltaRates(U, lam, ok).
 
-    rank: R of the gain; loss_tol: relative truncation of each group's loss; shape_noise: a gain
-    below this many times its rms low-rank error takes the shape of the Maxwellian's (see _realizable)."""
+    rank: R of the gain; loss_tol: relative truncation of each group's loss; relax_share: groups
+    below the first density share relax to the Maxwellian, above the second use the low-rank rate."""
 
-    def __init__(self, full, states, rank=512, loss_tol=1e-3, n_iter=300, n_refit=4000, shape_noise=10.0, **kw):
-        self.shape_noise = float(shape_noise)
+    def __init__(self, full, states, rank=512, loss_tol=1e-3, n_iter=300, n_refit=4000, relax_share=(1e-6, 1e-5), **kw):
+        self.relax_share = tuple(float(x) for x in relax_share)
         self.rank, self.loss_tol, self.n_iter = int(rank), float(loss_tol), int(n_iter)
         self._states0, self._n_refit, self._seed = states, int(n_refit), int(kw.get('seed', 0))
         super().__init__(full, states, **kw)
@@ -152,11 +182,9 @@ class BoxPolyLowRankRates(BoxPolyRates):
 
         # range of the pair gains' mean velocity, energy per particle and variance in each group
         self.glo, self.ghi, self.gvmin = np.full((G, 3), np.inf), np.full((G, 3), -np.inf), np.full(G, np.inf)
-        total = np.zeros((G, 4))
 
         def ranges(Yg, tot):
             Y = Yg.reshape(-1, G, 4)
-            total[:] += Y.sum(0)
             for g in range(G):
                 y = Y[Y[:, g, 0] > 1e-6 * tot, g]
                 if len(y):
@@ -208,8 +236,6 @@ class BoxPolyLowRankRates(BoxPolyRates):
             self.glo[:, k] = np.maximum(self.glo[:, k], self.bounds[:, 2 * k])
             self.ghi[:, k] = np.minimum(self.ghi[:, k], self.bounds[:, 2 * k + 1])
         self.gvmin = np.maximum(self.gvmin, 1e-3)
-        self.shape = np.where(none[:, None], np.column_stack([ctr, (ctr ** 2).sum(1) + 1.0]),
-                              total[:, 1:] / np.maximum(total[:, :1], 1e-300))
 
         # loss: K_b (monomial of b, m; monomial of any partner) truncated per group
         Q, K, first = [], [], [0]
@@ -316,25 +342,23 @@ class BoxPolyLowRankRates(BoxPolyRates):
             return (np.linalg.solve(M + ridge * M.diagonal().mean() * np.eye(len(M)), X.T @ (D[:, r] * w[:, g, None])) * h[:, None]).T
 
         V = V + np.concatenate(list(self.pool.map(solve, range(o // 4))))
-        err = (H @ V[::4].T - Y[:, ::4]) / np.maximum(np.abs(Y[:, ::4]).sum(1), 1e-300)[:, None]
-        self.noise = self.shape_noise * np.sqrt((err ** 2).mean(0))
         return V
 
     # -------------------------------------------------------- run time
     def _block(self, U, lam, ok):
         N, G = U.shape[:2]
-        gain, loss, dens = [], [], 0.0
-        for W, use in self._states(U, lam, ok):
+        gain, loss = [], []
+        states = self._states(U, lam, ok)
+        for W, use in states:
             phi = self._phi_of(W, use)
             flat, x = phi.reshape(N, -1), np.empty((N, G, 4))
             gain.append((flat @ self.A) * (flat @ self.B))
             _loss(phi, flat @ self.Q, self.first, self.K, x)
             loss.append(x)
-            dens = dens + phi[:, :, 0]
         D, C = ((gain[0] - gain[1]) @ self.Vt).reshape(N, G, 4), np.empty((N, G, 4))
-        _realizable(D, loss[1], self.noise, self.shape, self.glo, self.ghi, self.gvmin, C)
+        _realizable(D, loss[1], self.glo, self.ghi, self.gvmin, C)
         C -= loss[0]
-        C -= C.sum(1)[:, None] * (dens / np.maximum(dens.sum(1), 1e-300)[:, None])[:, :, None]
+        _relax_small(U, states[1][0], loss[1], self.relax_share, C)
         r = np.zeros(U.shape)
         r[:, :, _C4] = C
         return r
