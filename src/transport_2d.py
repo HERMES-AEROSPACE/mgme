@@ -22,34 +22,24 @@ conditions only have to fill the ghosts (fill_ghosts); the interior scheme
 never changes. Every interface flux is
 computed once and differenced, so the update telescopes exactly.
 """
-import math
 
 import numpy as np
 from numba import njit
 
-from .physics.maxent_batch import _erf_diff
+from .physics.maxent_batch import axis_about_peak
 from .shock_helper import minmod3
 
 NG = 2      # ghost layers per side, enough for a minmod slope next to the boundary
 
 
 @njit(cache=True)
-def _axis_moments(lo, hi, w, beta, out):
-    """out[k] = int_lo^hi v^k exp(-beta (v - w)^2) dv for k = 0..3."""
-    sb = math.sqrt(beta)
-    a = lo - w
-    b = hi - w
-    ea = math.exp(-beta * a * a)
-    eb = math.exp(-beta * b * b)
-    inv2b = 0.5 / beta
-    J0 = 0.5 * math.sqrt(math.pi / beta) * _erf_diff(sb * a, sb * b)
-    J1 = (ea - eb) * inv2b
-    J2 = (a * ea - b * eb) * inv2b + J0 * inv2b
-    J3 = (a * a * ea - b * b * eb) * inv2b + J1 / beta
-    out[0] = J0
-    out[1] = J1 + w * J0
-    out[2] = J2 + 2.0 * w * J1 + w * w * J0
-    out[3] = J3 + 3.0 * w * J2 + 3.0 * w * w * J1 + w * w * w * J0
+def _axis_moments(lo, hi, w, beta, out, t):
+    """out[k] = <v^k>, k = 0..3, of exp(-beta (v - w)^2) on [lo, hi]. t: (5,) work array."""
+    r, _ = axis_about_peak(lo, hi, w, beta, t)
+    out[0] = 1.0
+    out[1] = r + t[1]
+    out[2] = r * r + 2.0 * r * t[1] + t[2]
+    out[3] = r * r * r + 3.0 * r * r * t[1] + 3.0 * r * t[2] + t[3]
 
 
 @njit(cache=True)
@@ -84,6 +74,7 @@ def group_fluxes(U, lam, ok, bounds, fallback=True):
     X = np.empty(4)
     Y = np.empty(4)
     Z = np.empty(4)
+    t = np.empty(5)
     for i in range(N):
         for g in range(G):
             l = lam[i, g]
@@ -93,16 +84,13 @@ def group_fluxes(U, lam, ok, bounds, fallback=True):
                     _fallback(U[i, g], bd, Fx[i, g], Fy[i, g])
                 continue
             beta = -l[4]
-            _axis_moments(bd[0], bd[1], l[1] / (2.0 * beta), beta, X)
-            _axis_moments(bd[2], bd[3], l[2] / (2.0 * beta), beta, Y)
-            _axis_moments(bd[4], bd[5], l[3] / (2.0 * beta), beta, Z)
-            if not (X[0] > 0.0 and Y[0] > 0.0 and Z[0] > 0.0):
+            _axis_moments(bd[0], bd[1], l[1] / (2.0 * beta), beta, X, t)
+            _axis_moments(bd[2], bd[3], l[2] / (2.0 * beta), beta, Y, t)
+            _axis_moments(bd[4], bd[5], l[3] / (2.0 * beta), beta, Z, t)
+            if not np.isfinite(X[3] + Y[3] + Z[3]):
                 if fallback:
                     _fallback(U[i, g], bd, Fx[i, g], Fy[i, g])
                 continue
-            for V in (X, Y, Z):                  # per axis: the product of the three can underflow
-                for k in (1, 2, 3, 0):
-                    V[k] /= V[0]
             A = U[i, g, 0]
             # x-flux: int vx phi f
             Fx[i, g, 0] = A * X[1] * Y[0] * Z[0]

@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from src.physics.maxent import analytic_moments_hessian, solve_group_newton_analytic
-from src.physics.maxent_batch import fit_cells_analytic, fit_cells_threaded, _solve5
+from src.physics.maxent_batch import fit_cells_analytic, fit_cells_threaded
 from src.physics.grid import clipped_sample_window, sample_nodes
 from src.shock_helper import generate_regular_samples
 
@@ -151,19 +151,6 @@ def test_threaded_fit_is_bit_identical():
                 np.testing.assert_array_equal(a, b)
 
 
-def test_solve5_matches_numpy():
-    rng = np.random.default_rng(4)
-    for _ in range(50):
-        A = rng.standard_normal((5, 5))
-        H = A @ A.T + 1e-3 * np.eye(5)
-        g = rng.standard_normal(5)
-        x = np.empty(5)
-        assert _solve5(H, g, x, np.empty((5, 5)), np.empty(5, np.int64))
-        np.testing.assert_allclose(x, np.linalg.solve(H, g), rtol=1e-8, atol=1e-10)
-    assert not _solve5(np.zeros((5, 5)), np.ones(5), np.empty(5),
-                       np.empty((5, 5)), np.empty(5, np.int64))
-
-
 def test_cell_diagnostics_match_sample_grid():
     """Separable compiled Tx/tau/q == the driver's per-cell sample-grid version."""
     from src.physics.maxent_batch import cell_diagnostics
@@ -181,3 +168,29 @@ def test_cell_diagnostics_match_sample_grid():
         assert np.isclose(Tx[i], np.sum(xs**2 * w) / rho - ux**2, rtol=1e-10, atol=1e-12)
         np.testing.assert_allclose(tau[i], tau0, rtol=1e-9, atol=1e-11)
         np.testing.assert_allclose(q[i], q0, rtol=1e-9, atol=1e-11)
+
+
+@pytest.mark.parametrize('box, lam0', [
+    ([-2.0, 0.0, 4.0, 7.0, -6.5, 6.5], [-100.0, 780.0, 0.0, -91.0]),     # cold group far from v = 0: exp(beta u^2) overflows
+    ([4.0, 7.0, -2.0, 0.0, -6.5, 6.5], [-900.0, 300.0, 0.5, -3.5]),      # means 1e-3 from two walls: the peaks are far outside
+])
+def test_realizable_extremes_are_fitted_and_transported(box, lam0):
+    """The fit recovers lam and the fluxes match quadrature where exp(beta w^2) or erfc leave double range."""
+    from src.transport_2d import group_fluxes
+    box, lam0 = np.array([box]), np.array(lam0)
+    t, w = np.polynomial.legendre.leggauss(40)
+    ax = []
+    for d in range(3):
+        e = np.linspace(box[0, 2 * d], box[0, 2 * d + 1], 2001)          # panels far narrower than either scale
+        v = (0.5 * (e[1:] + e[:-1])[:, None] + 0.5 * np.diff(e)[:, None] * t).ravel()
+        f = lam0[d] * v + lam0[3] * v * v
+        f = np.tile(w, 2000) * np.exp(f - f.max())
+        ax.append([np.sum(f * v ** k) / f.sum() for k in range(4)])
+    X, Y, Z = ax
+    U = 1e-3 * np.array([[[1.0, X[1], Y[1], Z[1], X[2] + Y[2] + Z[2]]]])
+    lam, ok = fit_cells_analytic(U, np.zeros_like(U), box, RHO_FLOOR, N_SIGMA)
+    assert ok.all() and np.isfinite(lam).all()
+    np.testing.assert_allclose(lam[0, 0, 1:], lam0, rtol=1e-4, atol=1e-3)
+    Fx, _ = group_fluxes(U, lam, ok, box, fallback=False)
+    exact = 1e-3 * np.array([X[1], X[2], X[1] * Y[1], X[1] * Z[1], X[3] + X[1] * (Y[2] + Z[2])])
+    np.testing.assert_allclose(Fx[0, 0], exact, rtol=1e-7, atol=1e-12)

@@ -28,6 +28,8 @@ import numpy as np
 from numba import njit
 
 MAX_EVALS = 40      # of a group's moments, per fit; fits that converge need under 12
+FAR = 3.0           # a peak this many 1/sqrt(beta) outside its box is integrated from the wall
+GX, GW = np.polynomial.legendre.leggauss(40)
 
 
 @njit(cache=True, nogil=True)
@@ -103,46 +105,6 @@ def _moments(lam, bd, m, H, Ix, Iy, Iz, want_H):
 
 
 @njit(cache=True, nogil=True)
-def _solve5(H, g, x, LU, piv):
-    """x = H^-1 g by LU with partial pivoting (in place, no allocation).
-    Returns False on an exactly zero pivot, which is when np.linalg.solve
-    (LAPACK gesv) raises LinAlgError."""
-    for i in range(5):
-        for j in range(5):
-            LU[i, j] = H[i, j]
-        piv[i] = i
-    for k in range(5):
-        p = k
-        big = abs(LU[k, k])
-        for i in range(k + 1, 5):
-            if abs(LU[i, k]) > big:
-                big = abs(LU[i, k])
-                p = i
-        if big == 0.0:
-            return False
-        if p != k:
-            for j in range(5):
-                tmp = LU[k, j]; LU[k, j] = LU[p, j]; LU[p, j] = tmp
-            t = piv[k]; piv[k] = piv[p]; piv[p] = t
-        for i in range(k + 1, 5):
-            LU[i, k] /= LU[k, k]
-            f = LU[i, k]
-            for j in range(k + 1, 5):
-                LU[i, j] -= f * LU[k, j]
-    for i in range(5):                       # forward: L y = P g
-        s = g[piv[i]]
-        for j in range(i):
-            s -= LU[i, j] * x[j]
-        x[i] = s
-    for i in range(4, -1, -1):               # back: U x = y
-        s = x[i]
-        for j in range(i + 1, 5):
-            s -= LU[i, j] * x[j]
-        x[i] = s / LU[i, i]
-    return True
-
-
-@njit(cache=True, nogil=True)
 def _scaled_res(g, U):
     """max_j |g_j| / scale_j  (maxent.residual_scale); +inf if U unrealizable."""
     n = U[0]
@@ -165,113 +127,185 @@ def _scaled_res(g, U):
 
 
 @njit(cache=True, nogil=True)
-def _seed(U, bd, lam, m, H, Ix, Iy, Iz):
-    """maxent._maxwellian_seed: untruncated Maxwellian, lam[0] by continuous norm."""
-    n = U[0]
-    ux = U[1] / n; uy = U[2] / n; uz = U[3] / n
-    T = max(2.0 * (U[4] / n - ux * ux - uy * uy - uz * uz) / 3.0, 1e-6)
-    beta = 1.0 / (2.0 * T)
-    lam[0] = 0.0
-    lam[1] = 2 * beta * ux
-    lam[2] = 2 * beta * uy
-    lam[3] = 2 * beta * uz
-    lam[4] = -beta
-    _moments(lam, bd, m, H, Ix, Iy, Iz, False)
-    lam[0] += math.log(n) - math.log(m[0])
+def axis_about_peak(lo, hi, w, beta, t):
+    """Moments of exp(-beta (v - w)^2) on [lo, hi] about a reference point r near its largest value.
+
+    t[k] = <(v - r)^k>, k = 1..4, normalized. Returns r and log of the integral of
+    exp(-beta (v - w)^2 + beta (r - w)^2). Neither overflows or underflows: r is the peak w, or the
+    wall next to it when w lies more than FAR widths outside the box. There the density is an
+    exponential times a slowly varying Gaussian, integrated by Gauss-Legendre in (distance x slope)."""
+    x = math.sqrt(beta) * max(lo - w, w - hi)
+    if x <= FAR:
+        a, b = lo - w, hi - w
+        ea, eb = math.exp(-beta * a * a), math.exp(-beta * b * b)
+        i2 = 0.5 / beta
+        J0 = 0.5 * math.sqrt(math.pi / beta) * _erf_diff(math.sqrt(beta) * a, math.sqrt(beta) * b)
+        J1 = (ea - eb) * i2
+        J2 = (J0 - (b * eb - a * ea)) * i2
+        t[1] = J1 / J0
+        t[2] = J2 / J0
+        t[3] = (2.0 * J1 - (b * b * eb - a * a * ea)) * i2 / J0
+        t[4] = (3.0 * J2 - (b * b * b * eb - a * a * a * ea)) * i2 / J0
+        return w, math.log(J0)
+    r, sign = (lo, 1.0) if w < lo else (hi, -1.0)
+    g = 2.0 * beta * abs(r - w)                           # slope of the exponent at the wall
+    h = 0.5 * min(g * (hi - lo), 45.0)
+    c = beta / (g * g)
+    s0 = s1 = s2 = s3 = s4 = 0.0
+    for q in range(GX.size):
+        y = h * (1.0 + GX[q])
+        f = h * GW[q] * math.exp(-y - c * y * y)
+        s0 += f
+        f *= y; s1 += f
+        f *= y; s2 += f
+        f *= y; s3 += f
+        f *= y; s4 += f
+    d = sign / g
+    t[1] = d * s1 / s0
+    t[2] = d * d * s2 / s0
+    t[3] = d * d * d * s3 / s0
+    t[4] = d * d * d * d * s4 / s0
+    return r, math.log(s0 / g)
 
 
 @njit(cache=True, nogil=True)
-def _dual(lam, U, bd, m, H, Ix, Iy, Iz):
-    """Moments m and Hessian H at lam, with lam[0] set so that m[0] = U[0].
-    Returns the convex dual log Z(lam[1:]) - lam[1:].U[1:]/n; inf if not finite."""
-    lam[0] = 0.0
-    _moments(lam, bd, m, H, Ix, Iy, Iz, True)
-    if not (np.isfinite(m[0]) and m[0] > 0.0 and np.isfinite(m[4])):
-        return np.inf
-    L = math.log(m[0]) - (lam[1] * U[1] + lam[2] * U[2] + lam[3] * U[3] + lam[4] * U[4]) / U[0]
-    s = U[0] / m[0]
-    lam[0] = math.log(U[0]) - math.log(m[0])
-    for k in range(5):
-        m[k] *= s
-        for j in range(5):
-            H[k, j] *= s
+def _dual(l, bd, u, V, S, t):
+    """Convex dual log Z(l) - l . target, of exp(l[:3] . c + l[3] c^2) with c = v - u: the targets
+    are <c> = 0 and <c^2> = V. S[i] = mean, variance v, cov(c, c^2) / v and var(c^2) - cov(c, c^2)^2 / v
+    of c on axis i. inf if not finite."""
+    beta = -l[3]
+    L = beta * V
+    for i in range(3):
+        w = l[i] / (2.0 * beta)
+        r, logz = axis_about_peak(bd[2 * i] - u[i], bd[2 * i + 1] - u[i], w, beta, t)
+        L += logz + r * (l[i] - beta * r)
+        var = t[2] - t[1] * t[1]
+        cov = t[3] - t[1] * t[2]
+        if not var > 0.0:
+            return np.inf
+        S[i, 0] = r + t[1]
+        S[i, 1] = var
+        S[i, 2] = cov / var + 2.0 * r
+        S[i, 3] = t[4] - t[2] * t[2] - cov * cov / var
     return L if np.isfinite(L) else np.inf
 
 
 @njit(cache=True, nogil=True)
 def newton_analytic(U, lam_in, bd, lam, max_iter, tol, accept_floor, decrement, W):
     """Damped Newton on the convex dual log Z(lam[1:]) - lam[1:].U[1:]/n, the
-    mass fixed exactly by lam[0] at every iterate. Writes the result into
-    `lam` (continuous lam[0] calibration); returns success. W: (5, 5, 5) work array.
+    mass fixed exactly by lam[0]. Writes the result into `lam` (continuous
+    lam[0] calibration); returns success. W: (4, 5, 5) work array.
+
+    Works in velocities c relative to the group's mean. The axes are then
+    independent but for the shared c^2, so the Hessian is an arrowhead and the
+    step has a closed form; and with the box integrals taken about the peak
+    (axis_about_peak) nothing overflows for a cold group far from v = 0 or a mean
+    next to a wall. Moments strictly realizable on the box with less energy than
+    lam4 = 0 gives always have a solution.
 
     The line search is on the dual itself, not on the residual norm
     (solve_group_newton_analytic): the dual is convex, so a cold start takes
     ~6 moment evaluations instead of 11-17, and a group whose mean sits near
-    a box edge no longer stalls for hundreds of them. A fit still open after
-    MAX_EVALS has no solution (lam4 -> 0 or a mean on the edge).
+    a box edge no longer stalls for hundreds of them.
 
     Stops when the relative residual is below tol, or the Newton decrement
     sqrt(g.H^-1.g / n) below `decrement` (0: never), after taking the full
     step already computed there without evaluating it. In the second case
     the error left is of order decrement^2. Unlike the residual, the decrement
     accounts for the conditioning of groups with their mean near a box edge."""
-    m, mt, g, d, lt = W[0, 0], W[0, 1], W[0, 2], W[0, 3], W[0, 4]
-    H, Ht, LU = W[1], W[2], W[3]
-    Ix, Iy, Iz = W[4, 0], W[4, 1], W[4, 2]
-    piv = np.empty(5, np.int64)
+    n = U[0]
+    u, l, lt, d, g, t = W[0, 0], W[0, 1], W[0, 2], W[0, 3], W[0, 4], W[1, 0]
+    S, St = W[2], W[3]
+    V = U[4] / n
+    for i in range(3):
+        u[i] = U[1 + i] / n
+        V -= u[i] * u[i]
+        if not (bd[2 * i] < u[i] < bd[2 * i + 1]):
+            return False
+    if not V > 0.0:
+        return False
 
     L = np.inf
-    warm = lam_in[4] < 0.0
-    for k in range(1, 5):
-        lam[k] = lam_in[k]
-        if not np.isfinite(lam_in[k]):
-            warm = False
     evals = 1
-    if warm:
-        L = _dual(lam, U, bd, m, H, Ix, Iy, Iz)
-    if L == np.inf:
-        _seed(U, bd, lam, m, H, Ix, Iy, Iz)
-        L = _dual(lam, U, bd, m, H, Ix, Iy, Iz)
+    if lam_in[4] < 0.0:
+        l[3] = lam_in[4]
+        for i in range(3):
+            l[i] = lam_in[1 + i] + 2.0 * lam_in[4] * u[i]
+        if np.isfinite(l[0] + l[1] + l[2] + l[3]):
+            L = _dual(l, bd, u, V, S, t)
+    if L == np.inf:                              # cold: a Maxwellian; an exponential off a wall much nearer than its width
+        l[3] = -0.75 / V
+        for i in range(3):
+            a, b = u[i] - bd[2 * i], bd[2 * i + 1] - u[i]
+            l[i] = 0.0
+            if min(a, b) < 0.5 * math.sqrt(V / 3.0):
+                l[i] = -1.0 / a if a < b else 1.0 / b
+        L = _dual(l, bd, u, V, S, t)
         if L == np.inf:
             return False
 
+    done = False
     for _ in range(max_iter):
+        g[4] = -V                                # gradient: <c>, <c^2> - V
         g[0] = 0.0
+        s4 = 0.0
+        shift = 0.0
+        for i in range(3):
+            g[1 + i] = S[i, 0]
+            g[4] += S[i, 1] + S[i, 0] * S[i, 0]
+            shift += 2.0 * u[i] * S[i, 0]
+            s4 += S[i, 3]
+        d[3] = g[4]
+        for i in range(3):
+            d[3] -= S[i, 2] * g[1 + i]
+        if not s4 > 0.0:
+            break
+        d[3] /= s4
+        dec2 = g[4] * d[3]
+        for i in range(3):
+            d[i] = g[1 + i] / S[i, 1] - S[i, 2] * d[3]
+            dec2 += g[1 + i] * d[i]
+        g[4] += shift                            # the residual is measured on the raw moments
         for k in range(1, 5):
-            g[k] = m[k] - U[k]
+            g[k] *= n
         r = _scaled_res(g, U)
-        if not _solve5(H, g, d, LU, piv):
-            return r < accept_floor
-        dec2 = (g[1] * d[1] + g[2] * d[2] + g[3] * d[3] + g[4] * d[4]) / U[0]
-        if not dec2 >= 0.0:                      # H lost its positivity to round-off
-            return r < accept_floor
-        inside = lam[4] - d[4] < 0.0
+        done = r < accept_floor
+        if not dec2 >= 0.0:                      # positivity lost to round-off
+            break
+        inside = l[3] - d[3] < 0.0
         if inside and (r < tol or dec2 < decrement * decrement):
-            for k in range(5):
-                lam[k] -= d[k]
-            return True
-        step = 1.0 if inside else 0.9 * lam[4] / d[4]
+            for k in range(4):
+                l[k] -= d[k]
+            done = True
+            break
+        step = 1.0 if inside else 0.9 * l[3] / d[3]
         accepted = False
         while evals < MAX_EVALS:
-            for k in range(1, 5):
-                lt[k] = lam[k] - step * d[k]
-            Lt = _dual(lt, U, bd, mt, Ht, Ix, Iy, Iz)
+            for k in range(4):
+                lt[k] = l[k] - step * d[k]
+            Lt = _dual(lt, bd, u, V, St, t)
             evals += 1
             if Lt <= L - 1e-4 * step * dec2 + 1e-14 * (1.0 + abs(L)):
-                for k in range(5):
-                    lam[k] = lt[k]
-                m, mt = mt, m
-                H, Ht = Ht, H
+                for k in range(4):
+                    l[k] = lt[k]
+                S, St = St, S
                 L = Lt
                 accepted = True
                 break
             step *= 0.5
         if not accepted:
-            return r < accept_floor
-    g[0] = 0.0
-    for k in range(1, 5):
-        g[k] = m[k] - U[k]
-    return _scaled_res(g, U) < accept_floor
+            break
+    if not done:
+        return False
+    L = _dual(l, bd, u, V, S, t)                 # back to raw velocities; L + l3 V = log Z
+    if L == np.inf:
+        return False
+    lam[0] = math.log(n) - (L + l[3] * V)
+    lam[4] = l[3]
+    for i in range(3):
+        lam[1 + i] = l[i] - 2.0 * l[3] * u[i]
+        lam[0] += (l[3] * u[i] - l[i]) * u[i]
+    return True
 
 
 @njit(cache=True, nogil=True)
@@ -314,7 +348,7 @@ def fit_cells_analytic(U, lam_prev, bounds, rho_floor, n_sigma,
     N, G = U.shape[0], U.shape[1]
     lam = np.zeros((N, G, 5))
     ok = np.zeros((N, G), np.bool_)
-    W = np.empty((5, 5, 5))
+    W = np.empty((4, 5, 5))
     for i in range(N):
         for gi in range(G):
             if not _fittable(U[i, gi], bounds[gi], rho_floor, n_sigma):
