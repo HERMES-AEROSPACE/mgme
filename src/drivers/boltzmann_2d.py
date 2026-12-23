@@ -120,6 +120,8 @@ CONFIG = {
                                  # the Ma 3 plate is clean up to 4 steps and blows up at 9
         'fit_threads': 16,       # of the maxent fit
         'fit_retry': 3,          # a group whose fit failed is tried again every this many steps (1: every step)
+        'fit_decrement': 1e-3,   # the fit takes its last Newton step unchecked once the Newton decrement is below this,
+                                 # an error ~1e-6 (0: converge to 1e-10)
         't_avg': None,           # accumulate time averages of U and of the wall fluxes from this time on
         'n_jobs': 32,
         'seed': None,            # seeds numba's RNG in every worker (reproducible MC)
@@ -527,7 +529,8 @@ def run(cfg=None, outdir=None, verbose=True, max_steps=0):
         if wait.any():                          # zero density: not fitted this time, ok False as before
             V = Uf.copy()
             V[wait, 0] = 0.0
-        lam, ok = fit_cells_threaded(V, lam_prev, bounds, sp['rho_floor'], sp['n_sigma'], pool, 2 * fit_threads)
+        lam, ok = fit_cells_threaded(V, lam_prev, bounds, sp['rho_floor'], sp['n_sigma'], pool, 2 * fit_threads,
+                                     float(sp.get('fit_decrement') or 0.0))
         failed[:] = ~ok & (Uf[:, :, 0] > sp['rho_floor'])
         if collisions != 'off' and coll_every > 1 and (step - 1) % coll_every and 'coll' in last_rhs:
             k = last_rhs['coll'].reshape(Uf.shape)

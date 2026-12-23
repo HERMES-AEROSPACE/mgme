@@ -216,7 +216,7 @@ def test_single_row_needs_no_vy_cut_but_many_rows_do():
 def test_uniform_stream_with_kinetic_edges_is_steady():
     """A drifting Maxwellian fed by identical reservoirs on all four edges:
     nothing may change (collisionless)."""
-    c = _cfg(collisions='off', ic='drift', ic_u=(0.3, -0.2), t_end=1.0)
+    c = _cfg(collisions='off', ic='drift', ic_u=(0.3, -0.2), t_end=1.0, fit_decrement=0.0)     # to round-off
     c['BC'].update(x='kinetic', y='kinetic')
     st = (1.0, (0.3, -0.2, 0.0), 1.0)
     c['RESERVOIRS'] = {e: st for e in ('x-', 'x+', 'y-', 'y+')}
@@ -287,7 +287,7 @@ def _oblique(Ny, **kw):
     from src.drivers.boltzmann_2d import shock_config
     c = shock_config(3.0, [-2.0, 0.0, 2.5], [0.0, 2.0], Ny=Ny, angle=45.0,
                      vel=((-6.5, 7.0), (-6.5, 7.0), (-6.5, 6.5)), **kw)
-    c['SIMULATION_PARAMS'].update(collisions='off', t_end=1e9, output_every=10, n_jobs=1)
+    c['SIMULATION_PARAMS'].update(collisions='off', t_end=1e9, output_every=10, n_jobs=1, fit_decrement=0.0)
     return c
 
 

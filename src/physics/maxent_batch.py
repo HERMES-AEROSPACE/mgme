@@ -2,9 +2,9 @@
 
 `fit_cells_analytic` solves the continuous-moment maxent dual for EVERY
 (cell, group) of a step in one numba call; `fit_cells_threaded` (the 2-D solver) splits the cells over
-threads. It is the same algorithm as
-`maxent.solve_group_newton_analytic` (same warm-start recalibration, same
-Newton + backtracking line search, same relative tol / accept_floor), preceded
+threads. It solves the same problem as
+`maxent.solve_group_newton_analytic` to the same relative tol / accept_floor,
+but with the line search on the convex dual (see `newton_analytic`), preceded
 by the pre-fit gates (`_fittable`). It returns lam with the CONTINUOUS lam[0]
 calibration; `shock_helper.generate_regular_samples` then renormalises lam[0]
 onto each group's sample grid, which is the convention lam_cache, collide's
@@ -27,6 +27,19 @@ import math
 import numpy as np
 from numba import njit
 
+MAX_EVALS = 40      # of a group's moments, per fit; fits that converge need under 12
+
+
+@njit(cache=True, nogil=True)
+def _erf_diff(x0, x1):
+    """erf(x1) - erf(x0), from erfc when both lie on one side: a fitted peak far
+    outside its box would otherwise lose nearly all digits to cancellation."""
+    if x0 > 0.0:
+        return math.erfc(x0) - math.erfc(x1)
+    if x1 < 0.0:
+        return math.erfc(-x1) - math.erfc(-x0)
+    return math.erf(x1) - math.erf(x0)
+
 
 @njit(cache=True, nogil=True)
 def _axis_raw(lo, hi, w, beta, out):
@@ -37,7 +50,7 @@ def _axis_raw(lo, hi, w, beta, out):
     b = hi - w
     ea = math.exp(-beta * a * a)
     eb = math.exp(-beta * b * b)
-    J0 = 0.5 * math.sqrt(math.pi / beta) * (math.erf(s * b) - math.erf(s * a))
+    J0 = 0.5 * math.sqrt(math.pi / beta) * _erf_diff(s * a, s * b)
     J1 = (ea - eb) / (2.0 * beta)
     J2 = (1.0 * J0 - (b * eb - a * ea)) / (2.0 * beta)
     J3 = (2.0 * J1 - (b * b * eb - a * a * ea)) / (2.0 * beta)
@@ -168,79 +181,97 @@ def _seed(U, bd, lam, m, H, Ix, Iy, Iz):
 
 
 @njit(cache=True, nogil=True)
-def newton_analytic(U, lam_in, bd, lam, max_iter, tol, accept_floor):
-    """Compiled solve_group_newton_analytic. Writes the result into `lam`
-    (continuous lam[0] calibration); returns success."""
-    m = np.empty(5); H = np.empty((5, 5))
-    mt = np.empty(5); Ht = np.empty((5, 5))
-    g = np.empty(5); d = np.empty(5); lt = np.empty(5)
-    Ix = np.empty(5); Iy = np.empty(5); Iz = np.empty(5)
-    LU = np.empty((5, 5)); piv = np.empty(5, np.int64)
-
-    finite = True
+def _dual(lam, U, bd, m, H, Ix, Iy, Iz):
+    """Moments m and Hessian H at lam, with lam[0] set so that m[0] = U[0].
+    Returns the convex dual log Z(lam[1:]) - lam[1:].U[1:]/n; inf if not finite."""
+    lam[0] = 0.0
+    _moments(lam, bd, m, H, Ix, Iy, Iz, True)
+    if not (np.isfinite(m[0]) and m[0] > 0.0 and np.isfinite(m[4])):
+        return np.inf
+    L = math.log(m[0]) - (lam[1] * U[1] + lam[2] * U[2] + lam[3] * U[3] + lam[4] * U[4]) / U[0]
+    s = U[0] / m[0]
+    lam[0] = math.log(U[0]) - math.log(m[0])
     for k in range(5):
+        m[k] *= s
+        for j in range(5):
+            H[k, j] *= s
+    return L if np.isfinite(L) else np.inf
+
+
+@njit(cache=True, nogil=True)
+def newton_analytic(U, lam_in, bd, lam, max_iter, tol, accept_floor, decrement, W):
+    """Damped Newton on the convex dual log Z(lam[1:]) - lam[1:].U[1:]/n, the
+    mass fixed exactly by lam[0] at every iterate. Writes the result into
+    `lam` (continuous lam[0] calibration); returns success. W: (5, 5, 5) work array.
+
+    The line search is on the dual itself, not on the residual norm
+    (solve_group_newton_analytic): the dual is convex, so a cold start takes
+    ~6 moment evaluations instead of 11-17, and a group whose mean sits near
+    a box edge no longer stalls for hundreds of them. A fit still open after
+    MAX_EVALS has no solution (lam4 -> 0 or a mean on the edge).
+
+    Stops when the relative residual is below tol, or the Newton decrement
+    sqrt(g.H^-1.g / n) below `decrement` (0: never), after taking the full
+    step already computed there without evaluating it. In the second case
+    the error left is of order decrement^2. Unlike the residual, the decrement
+    accounts for the conditioning of groups with their mean near a box edge."""
+    m, mt, g, d, lt = W[0, 0], W[0, 1], W[0, 2], W[0, 3], W[0, 4]
+    H, Ht, LU = W[1], W[2], W[3]
+    Ix, Iy, Iz = W[4, 0], W[4, 1], W[4, 2]
+    piv = np.empty(5, np.int64)
+
+    L = np.inf
+    warm = lam_in[4] < 0.0
+    for k in range(1, 5):
         lam[k] = lam_in[k]
         if not np.isfinite(lam_in[k]):
-            finite = False
-    if lam[4] >= 0.0 or not finite:
+            warm = False
+    evals = 1
+    if warm:
+        L = _dual(lam, U, bd, m, H, Ix, Iy, Iz)
+    if L == np.inf:
         _seed(U, bd, lam, m, H, Ix, Iy, Iz)
-    else:
-        # Recalibrate lam[0] so the continuous 0th moment ~ U[0].
-        l0 = lam[0]
-        lam[0] = 0.0
-        _moments(lam, bd, m, H, Ix, Iy, Iz, False)
-        if np.isfinite(m[0]) and m[0] > 0.0 and U[0] > 0.0:
-            lam[0] = math.log(U[0]) - math.log(m[0])
-        else:
-            lam[0] = l0
-            _seed(U, bd, lam, m, H, Ix, Iy, Iz)
-
-    _moments(lam, bd, m, H, Ix, Iy, Iz, True)
-    gn = 0.0
-    for k in range(5):
-        g[k] = m[k] - U[k]
-        gn += g[k] * g[k]
-    gn = math.sqrt(gn)
+        L = _dual(lam, U, bd, m, H, Ix, Iy, Iz)
+        if L == np.inf:
+            return False
 
     for _ in range(max_iter):
-        for k in range(5):
-            if not np.isfinite(g[k]):
-                return False
-        if _scaled_res(g, U) < tol:
-            return True
+        g[0] = 0.0
+        for k in range(1, 5):
+            g[k] = m[k] - U[k]
+        r = _scaled_res(g, U)
         if not _solve5(H, g, d, LU, piv):
-            return _scaled_res(g, U) < accept_floor
-        step = 1.0
-        accepted = False
-        for _ls in range(40):
+            return r < accept_floor
+        dec2 = (g[1] * d[1] + g[2] * d[2] + g[3] * d[3] + g[4] * d[4]) / U[0]
+        if not dec2 >= 0.0:                      # H lost its positivity to round-off
+            return r < accept_floor
+        inside = lam[4] - d[4] < 0.0
+        if inside and (r < tol or dec2 < decrement * decrement):
             for k in range(5):
+                lam[k] -= d[k]
+            return True
+        step = 1.0 if inside else 0.9 * lam[4] / d[4]
+        accepted = False
+        while evals < MAX_EVALS:
+            for k in range(1, 5):
                 lt[k] = lam[k] - step * d[k]
-            if lt[4] < 0.0:
-                _moments(lt, bd, mt, Ht, Ix, Iy, Iz, True)
-                ok = True
+            Lt = _dual(lt, U, bd, mt, Ht, Ix, Iy, Iz)
+            evals += 1
+            if Lt <= L - 1e-4 * step * dec2 + 1e-14 * (1.0 + abs(L)):
                 for k in range(5):
-                    if not np.isfinite(mt[k]):
-                        ok = False
-                if ok:
-                    gtn = 0.0
-                    for k in range(5):
-                        gtn += (mt[k] - U[k]) ** 2
-                    gtn = math.sqrt(gtn)
-                    if gtn < gn:
-                        for k in range(5):
-                            lam[k] = lt[k]
-                            m[k] = mt[k]
-                            g[k] = mt[k] - U[k]
-                            for j in range(5):
-                                H[k, j] = Ht[k, j]
-                        gn = gtn
-                        accepted = True
-                        break
+                    lam[k] = lt[k]
+                m, mt = mt, m
+                H, Ht = Ht, H
+                L = Lt
+                accepted = True
+                break
             step *= 0.5
         if not accepted:
-            return _scaled_res(g, U) < accept_floor
-    rel = _scaled_res(g, U)
-    return rel < tol or rel < accept_floor
+            return r < accept_floor
+    g[0] = 0.0
+    for k in range(1, 5):
+        g[k] = m[k] - U[k]
+    return _scaled_res(g, U) < accept_floor
 
 
 @njit(cache=True, nogil=True)
@@ -269,12 +300,13 @@ def _fittable(U, bd, rho_floor, n_sigma):
 
 @njit(cache=True, nogil=True)
 def fit_cells_analytic(U, lam_prev, bounds, rho_floor, n_sigma,
-                       max_iter=50, tol=1e-10, accept_floor=1e-4):
+                       max_iter=50, tol=1e-10, accept_floor=1e-4, decrement=0.0):
     """Fit every (cell, group) at once.
 
     U        (N, G, 5)  moments
     lam_prev (N, G, 5)  warm starts (lam_cache; all-zero row = cold start)
     bounds   (G, 6)     group boxes
+    decrement           cheaper stopping rule, off by default (newton_analytic)
     Returns lam (N, G, 5) with continuous lam[0] calibration, and ok (N, G).
     Rows with ok False are zero; generate_regular_samples gives such groups
     no samples.
@@ -282,22 +314,24 @@ def fit_cells_analytic(U, lam_prev, bounds, rho_floor, n_sigma,
     N, G = U.shape[0], U.shape[1]
     lam = np.zeros((N, G, 5))
     ok = np.zeros((N, G), np.bool_)
+    W = np.empty((5, 5, 5))
     for i in range(N):
         for gi in range(G):
             if not _fittable(U[i, gi], bounds[gi], rho_floor, n_sigma):
                 continue
             if newton_analytic(U[i, gi], lam_prev[i, gi], bounds[gi], lam[i, gi],
-                               max_iter, tol, accept_floor):
+                               max_iter, tol, accept_floor, decrement, W):
                 ok[i, gi] = True
             else:
                 lam[i, gi, :] = 0.0
     return lam, ok
 
 
-def fit_cells_threaded(U, lam_prev, bounds, rho_floor, n_sigma, pool, blocks):
+def fit_cells_threaded(U, lam_prev, bounds, rho_floor, n_sigma, pool, blocks, decrement=0.0):
     """fit_cells_analytic over blocks of cells in a thread pool: same result, bit for bit."""
     ix = [(i[0], i[-1] + 1) for i in np.array_split(np.arange(len(U)), blocks) if i.size]
-    out = list(pool.map(lambda i: fit_cells_analytic(U[i[0]:i[1]], lam_prev[i[0]:i[1]], bounds, rho_floor, n_sigma), ix))
+    out = list(pool.map(lambda i: fit_cells_analytic(U[i[0]:i[1]], lam_prev[i[0]:i[1]], bounds, rho_floor, n_sigma,
+                                                  decrement=decrement), ix))
     return np.concatenate([o[0] for o in out]), np.concatenate([o[1] for o in out])
 
 

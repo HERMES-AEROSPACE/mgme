@@ -27,6 +27,7 @@ import math
 import numpy as np
 from numba import njit
 
+from .physics.maxent_batch import _erf_diff
 from .shock_helper import minmod3
 
 NG = 2      # ghost layers per side, enough for a minmod slope next to the boundary
@@ -41,7 +42,7 @@ def _axis_moments(lo, hi, w, beta, out):
     ea = math.exp(-beta * a * a)
     eb = math.exp(-beta * b * b)
     inv2b = 0.5 / beta
-    J0 = 0.5 * math.sqrt(math.pi / beta) * (math.erf(sb * b) - math.erf(sb * a))
+    J0 = 0.5 * math.sqrt(math.pi / beta) * _erf_diff(sb * a, sb * b)
     J1 = (ea - eb) * inv2b
     J2 = (a * ea - b * eb) * inv2b + J0 * inv2b
     J3 = (a * a * ea - b * b * eb) * inv2b + J1 / beta
@@ -99,7 +100,10 @@ def group_fluxes(U, lam, ok, bounds, fallback=True):
                 if fallback:
                     _fallback(U[i, g], bd, Fx[i, g], Fy[i, g])
                 continue
-            A = U[i, g, 0] / (X[0] * Y[0] * Z[0])
+            for V in (X, Y, Z):                  # per axis: the product of the three can underflow
+                for k in (1, 2, 3, 0):
+                    V[k] /= V[0]
+            A = U[i, g, 0]
             # x-flux: int vx phi f
             Fx[i, g, 0] = A * X[1] * Y[0] * Z[0]
             Fx[i, g, 1] = A * X[2] * Y[0] * Z[0]

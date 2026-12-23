@@ -109,6 +109,37 @@ def test_sample_grids_from_fit():
             assert nv[g] > 0
 
 
+def test_decrement_stop_matches_full_fit():
+    """The 2-D solver's early stop: same groups fitted, fluxes unchanged to 1e-5."""
+    from src.transport_2d import group_fluxes
+    U = _states(seed=6)
+    ref, ok = fit_cells_analytic(U, np.zeros_like(U), BOUNDS, RHO_FLOOR, N_SIGMA)
+    warm = ref * (1.0 + 0.02 * np.random.default_rng(7).standard_normal(ref.shape))
+    lam, ok1 = fit_cells_analytic(U, warm, BOUNDS, RHO_FLOOR, N_SIGMA, decrement=1e-3)
+    assert np.array_equal(ok, ok1)
+    assert not np.array_equal(lam, ref)
+    for a, b in zip(group_fluxes(U, lam, ok, BOUNDS), group_fluxes(U, ref, ok, BOUNDS)):
+        assert np.all(np.abs(a - b)[ok] <= 1e-5 * U[ok][:, 4:5])
+
+
+def test_mean_near_box_edge_converges():
+    """Peak far outside the box (erf differences cancel there): the fit still
+    recovers the moments, from a cold start."""
+    box = np.array([[-1.5, 0.0, 0.0, 1.0, -6.5, 6.5]])
+    lam0 = np.array([0.0, 0.4, 8.0, 0.0, -0.35])
+    ax = []                                 # 1-D moments 0..2 by Gauss quadrature: no erf involved
+    t, w = np.polynomial.legendre.leggauss(80)
+    for d in range(3):
+        lo, hi = box[0, 2 * d:2 * d + 2]
+        v = 0.5 * (hi - lo) * t + 0.5 * (hi + lo)
+        ax.append([np.sum(w * v**k * np.exp(lam0[1 + d] * v + lam0[4] * v * v)) for k in range(3)])
+    (x0, x1, x2), (y0, y1, y2), (z0, z1, z2) = ax
+    U = 1e-3 * np.array([[[1.0, x1 / x0, y1 / y0, 0.0, x2 / x0 + y2 / y0 + z2 / z0]]])
+    lam, ok = fit_cells_analytic(U, np.zeros_like(U), box, RHO_FLOOR, N_SIGMA)
+    assert ok.all()
+    np.testing.assert_allclose(lam[0, 0, 1:], lam0[1:], rtol=1e-5, atol=1e-6)
+
+
 def test_threaded_fit_is_bit_identical():
     from concurrent.futures import ThreadPoolExecutor
     U = _states(seed=2, n_cells=23)
