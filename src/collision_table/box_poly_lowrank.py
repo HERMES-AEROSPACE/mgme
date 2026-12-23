@@ -24,6 +24,10 @@ A, B, V come from alternating least squares on the gain tensor in coordinates
 where each group's phi has unit second moment over the training mixtures; V is
 then refitted on whole-cell rates of a second set of mixtures, each group's error
 weighed against that group's own collision rate.
+
+Only n_pair of the training mixtures are labelled for each pair, chosen before labelling by
+their leverage in that pair's fit (see _select). A uniform choice of the same size doubles the
+error of the low-rank gain.
 """
 from itertools import combinations_with_replacement
 
@@ -63,6 +67,46 @@ def _loss(phi, fields, first, K, out):
                     for j in range(phi.shape[2]):
                         a += K[k, m, j] * phi[c, g, j]
                     out[c, g, m] += a * fields[c, k]
+
+
+@njit(cache=True, nogil=True)
+def _loss_beyond_range(W, use, mid, half, bounds, L):
+    """Correct in place the loss L (N, G, 4) of groups whose features lie outside the fit's range.
+
+    The fit is evaluated at the clamped features, so what it removes per particle belongs to that
+    clamped state: from a colder group it would take energy the group does not have. The particles
+    lost differ from the group's average only by its spread (mean: cov(v, nu) / nu), so the fitted
+    differences from the clamped state are applied to the group itself, scaled down with its variance
+    and, for the mean, with its distance to a wall it is nearer to than the fit's range."""
+    s, c, q = np.empty(3), np.empty(3), np.empty(2)
+    for i in range(W.shape[0]):
+        for g in range(W.shape[1]):
+            if not (use[i, g] and L[i, g, 0] > 0.0):
+                continue
+            n = W[i, g, 0]
+            s[0], s[1], w = W[i, g, 1] / n, W[i, g, 2] / n, W[i, g, 3] / n
+            V = W[i, g, 4] / n - s[0] * s[0] - s[1] * s[1] - w * w
+            s[2] = np.log(max(V / 3.0, 1e-12))
+            inside = True
+            for k in range(3):
+                c[k] = min(mid[g, k] + half[g, k], max(mid[g, k] - half[g, k], s[k]))
+                inside = inside and abs(s[k] - c[k]) <= 1e-12 * (1.0 + abs(c[k]))
+            if inside:
+                continue
+            Vc = 3.0 * np.exp(c[2])
+            r = min(1.0, max(V, 0.0) / Vc)
+            dV = L[i, g, 3] / L[i, g, 0] - Vc
+            e = V
+            for k in range(2):
+                q[k] = L[i, g, 1 + k] / L[i, g, 0]
+                dV -= q[k] * q[k]
+                d = min(s[k] - bounds[g, 2 * k], bounds[g, 2 * k + 1] - s[k])
+                dc = min(c[k] - bounds[g, 2 * k], bounds[g, 2 * k + 1] - c[k])
+                near = min(1.0, max(d, 0.0) / dc) if dc > 0.0 else 0.0
+                q[k] = s[k] + (q[k] - c[k]) * r * near
+                e += q[k] * q[k]
+            L[i, g, 1], L[i, g, 2] = L[i, g, 0] * q[0], L[i, g, 0] * q[1]
+            L[i, g, 3] = L[i, g, 0] * (e + w * w + r * dV)
 
 
 @njit(cache=True, nogil=True)
@@ -124,15 +168,37 @@ def _rank(w, tol):
     return min(int((tail > tol).sum()) + 1, w.size)
 
 
+def _select(X, m, rng):
+    """About m rows of the weighted design matrix X (N, K) and their least-squares weights.
+
+    Inclusion probabilities q: 80% leverage, 20% uniform. The weights 1 / sqrt(q) make the
+    subset's normal equations unbiased for those of all rows."""
+    N = len(X)
+    if N <= m:
+        return np.arange(N), np.ones(N)
+    X = X / np.sqrt((X ** 2).mean(0) + 1e-300)
+    w, V = np.linalg.eigh(X.T @ X)
+    k = w > 1e-12 * w[-1]
+    lev = ((X @ (V[:, k] / np.sqrt(w[k]))) ** 2).sum(1)
+    q = np.minimum(1.0, m * (0.8 * lev / lev.sum() + 0.2 / N))
+    for _ in range(20):
+        q = np.minimum(1.0, q * m / q.sum())
+    o = rng.permutation(N)                               # systematic sampling in random order
+    edge = np.floor(np.concatenate([[0.0], np.cumsum(q[o])]) + rng.random())
+    i = o[np.diff(edge) > 0.0]
+    return i, 1.0 / np.sqrt(q[i])
+
+
 class BoxPolyLowRankRates(BoxPolyRates):
     """Collision rates (N, G, 5), called as BoxDeltaRates(U, lam, ok).
 
-    rank: R of the gain; loss_tol: relative truncation of each group's loss; relax_share: groups
+    rank: R of the gain; n_pair: labelled training mixtures per pair; loss_tol: relative truncation
+    of each group's loss; n_iter: most ALS sweeps; relax_share: groups
     below the first density share relax to the Maxwellian, above the second use the low-rank rate."""
 
-    def __init__(self, full, states, rank=512, loss_tol=1e-3, n_iter=300, n_refit=4000, relax_share=(1e-6, 1e-5), **kw):
+    def __init__(self, full, states, rank=512, n_pair=400, loss_tol=1e-3, n_iter=300, n_refit=4000, relax_share=(1e-6, 1e-5), **kw):
         self.relax_share = tuple(float(x) for x in relax_share)
-        self.rank, self.loss_tol, self.n_iter = int(rank), float(loss_tol), int(n_iter)
+        self.rank, self.n_pair, self.loss_tol, self.n_iter = int(rank), int(n_pair), float(loss_tol), int(n_iter)
         self._states0, self._n_refit, self._seed = states, int(n_refit), int(kw.get('seed', 0))
         super().__init__(full, states, **kw)
         self.summary = (f'gain rank {self.rank}, tensor error {self.tensor_error:.4f}, '
@@ -192,12 +258,19 @@ class BoxPolyLowRankRates(BoxPolyRates):
                     self.glo[g], self.ghi[g] = np.minimum(self.glo[g], q.min(0)), np.maximum(self.ghi[g], q.max(0))
                     self.gvmin[g] = min(self.gvmin[g], (q[:, 2] - q[:, 0] ** 2 - q[:, 1] ** 2).min())
 
-        def fit(p, c, Yg, Yb, Yc):
+        def select(p):
+            b, d = self.iu[p], self.ju[p]
+            c = np.nonzero(col[:, b] & col[:, d])[0]
+            X = unit[c, b][:, pi] * unit[c, d][:, pj] * np.sqrt(U[c, b, 0] * U[c, d, 0])[:, None]
+            i, r = _select(X, self.n_pair, np.random.default_rng([self._seed, p]))
+            return c[i], r
+
+        def fit(p, c, r, Yg, Yb, Yc):
             if c.size < 4 * J:
                 return 2
             b, d = self.iu[p], self.ju[p]
             w = U[c, b, 0] * U[c, d, 0]
-            w = np.sqrt(w / w.max())[:, None]
+            w = (np.sqrt(w / w.max()) * r)[:, None]
             F = unit[c, b][:, pi] * unit[c, d][:, pj]
             X = np.linalg.lstsq(F * w, np.hstack([Yg, Yb, Yc]) * w, rcond=1e-6)[0]
             full = np.zeros((J, J, X.shape[1]))
@@ -212,21 +285,18 @@ class BoxPolyLowRankRates(BoxPolyRates):
                 TL[b, d], TL[d, b] = lb, lc.transpose(1, 0, 2)
             return 0
 
-        a = 0
-        while a < NP:
-            sel, tot, e = [], 0, a
-            while e < NP and (tot == 0 or tot < chunk):
-                c = np.nonzero(col[:, self.iu[e]] & col[:, self.ju[e]])[0]
-                sel.append(c); tot += c.size; e += 1
-            pc = np.concatenate(sel)
-            pk = np.repeat(np.arange(a, e), [c.size for c in sel])
+        step = max(1, chunk // self.n_pair)
+        for a in range(0, NP, step):
+            e = min(a + step, NP)
+            sel = list(self.pool.map(select, range(a, e)))
+            pc, rw = (np.concatenate(x) for x in zip(*sel))
+            pk = np.repeat(np.arange(a, e), [c.size for c, _ in sel])
             Yg, Yb, Yc, bad = self._pair_parts(grp, pc, self.iu[pk], self.ju[pk])
             ranges(Yg[~bad], Yg[~bad, :, 0].sum(1))
             Yg = Yg.reshape(pc.size, -1)
             jobs = [(p, m) for p in range(a, e) for m in (np.nonzero((pk == p) & ~bad)[0],)]
-            res = list(self.pool.map(lambda x: fit(x[0], pc[x[1]], Yg[x[1]], Yb[x[1]], Yc[x[1]]), jobs))
+            res = list(self.pool.map(lambda x: fit(x[0], pc[x[1]], rw[x[1]], Yg[x[1]], Yb[x[1]], Yc[x[1]]), jobs))
             self.stats['dropped_pairs'] += res.count(2)
-            a = e
 
         none = ~np.isfinite(self.gvmin)                      # groups no pair reaches: gain 0 at the box centre
         ctr = 0.5 * (self.bounds[:, [0, 2]] + self.bounds[:, [1, 3]])
@@ -258,7 +328,10 @@ class BoxPolyLowRankRates(BoxPolyRates):
         self.Vt = np.ascontiguousarray((V * sc[:, None]).T)
 
     def _als(self, T):
-        """A, B, V with T ~ sum_r A_r B_r V_r, on the Tucker core of T."""
+        """A, B, V with T ~ sum_r A_r B_r V_r, on the Tucker core of T.
+
+        The products with the core are single precision (nearly all of the time); the R x R
+        systems are solved in double."""
         n, o = T.shape[1:]
         nT = np.linalg.norm(T)
         rows = self._split(n, 4 * self.threads)
@@ -270,8 +343,9 @@ class BoxPolyLowRankRates(BoxPolyRates):
         r1, r3 = P1.shape[1], P3.shape[1]
         C = (P1.T @ C.reshape(n, -1)).reshape(r1, r1, r3)
         C = 0.5 * (C + C.transpose(1, 0, 2))
+        nC2, scale = (C ** 2).sum(), np.linalg.norm(C, axis=(1, 2))[:, None]
+        C = C.astype(np.float32)
         rng, R = np.random.default_rng(self._seed), self.rank
-        scale = np.linalg.norm(C, axis=(1, 2))[:, None]
         A, B = (x / np.linalg.norm(x, axis=0) for x in (rng.standard_normal((2, r1, R)) * scale))
         V = np.zeros((r3, R))
         rows = self._split(r1, 2 * self.threads)
@@ -281,16 +355,18 @@ class BoxPolyLowRankRates(BoxPolyRates):
             return np.linalg.solve(H, (M + mu * (H.diagonal().mean() / (1.0 + mu)) * old).T).T
 
         def for_V(i):
-            return C[i].reshape(-1, r3).T @ (A[i][:, None] * B[None]).reshape(-1, R)
+            return C[i].reshape(-1, r3).T @ (A4[i][:, None] * B4[None]).reshape(-1, R)
 
         def for_side(X):
+            X, V4 = X.astype(np.float32), V.astype(np.float32)
             return np.concatenate(list(self.pool.map(
-                lambda i: ((C[i].reshape(-1, r3) @ V).reshape(i.size, r1, R) * X[None]).sum(1), rows)))
+                lambda i: ((C[i].reshape(-1, r3) @ V4).reshape(i.size, r1, R) * X[None]).sum(1), rows)))
 
-        nC2, best, hist = (C ** 2).sum(), None, []
+        best, hist = None, []
         for it in range(self.n_iter):
             mu = 1e-3 if it < 10 else 1e-5
-            MV, H = sum(self.pool.map(for_V, rows)), (A.T @ A) * (B.T @ B)
+            A4, B4 = A.astype(np.float32), B.astype(np.float32)
+            MV, H = sum(self.pool.map(for_V, rows)).astype(float), (A.T @ A) * (B.T @ B)
             V = solve(MV, H, V, mu)
             err = np.sqrt(max(nC2 - 2.0 * (MV * V).sum() + (H * (V.T @ V)).sum(), 0.0)) / nT
             if not np.isfinite(err):
@@ -354,6 +430,7 @@ class BoxPolyLowRankRates(BoxPolyRates):
             flat, x = phi.reshape(N, -1), np.empty((N, G, 4))
             gain.append((flat @ self.A) * (flat @ self.B))
             _loss(phi, flat @ self.Q, self.first, self.K, x)
+            _loss_beyond_range(W, use, self.gmid, self.ghalf, self.bounds, x)
             loss.append(x)
         D, C = ((gain[0] - gain[1]) @ self.Vt).reshape(N, G, 4), np.empty((N, G, 4))
         _realizable(D, loss[1], self.glo, self.ghi, self.gvmin, C)
