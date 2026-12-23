@@ -236,10 +236,12 @@ class BoxPolyRates:
         r[:, :, _C4] = out.reshape(len(U), -1, 4)
         return r
 
-    def __call__(self, U, lam, ok):
+    def __call__(self, U, lam, ok, nu=None):
+        """nu: (N, G) array to fill with each group's loss rate per density (BoxPolyLowRankRates only)."""
         U = np.ascontiguousarray(U)
         parts = np.array_split(np.arange(len(U)), min(self.threads, len(U)))
-        out = np.concatenate(list(self.pool.map(lambda i: self._block(U[i], lam[i], ok[i]), parts)))
+        extra = lambda i: () if nu is None else (nu[i[0]:i[-1] + 1],)
+        out = np.concatenate(list(self.pool.map(lambda i: self._block(U[i], lam[i], ok[i], *extra(i)), parts)))
         self.stats['calls'] += 1
         self.stats['cells'] += len(U)
         return out

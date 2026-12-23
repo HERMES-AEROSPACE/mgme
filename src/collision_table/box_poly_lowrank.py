@@ -345,7 +345,7 @@ class BoxPolyLowRankRates(BoxPolyRates):
         return V
 
     # -------------------------------------------------------- run time
-    def _block(self, U, lam, ok):
+    def _block(self, U, lam, ok, nu=None):
         N, G = U.shape[:2]
         gain, loss = [], []
         states = self._states(U, lam, ok)
@@ -359,6 +359,11 @@ class BoxPolyLowRankRates(BoxPolyRates):
         _realizable(D, loss[1], self.glo, self.ghi, self.gvmin, C)
         C -= loss[0]
         _relax_small(U, states[1][0], loss[1], self.relax_share, C)
+        if nu is not None:                                   # the larger of f's and M's; the cell mean where neither collides
+            q = [np.where(L[:, :, 0] > 0.0, L[:, :, 0] / np.maximum(W[:, :, 0], 1e-300), 0.0)
+                 for L, (W, _) in zip(loss, states)]
+            nu[:] = np.maximum(*q)
+            nu[:] = np.where(nu > 0.0, nu, (loss[0][:, :, 0].sum(1) / U[:, :, 0].sum(1))[:, None])
         r = np.zeros(U.shape)
         r[:, :, _C4] = C
         return r

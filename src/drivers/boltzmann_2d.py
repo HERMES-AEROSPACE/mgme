@@ -5,6 +5,7 @@
     python -m src.drivers.boltzmann_2d --shock 3 --angle 45 --vx-cuts=-2,0,1,2.5,4 --vy-cuts=-2,0,1,2.5,4 --collisions cubic --outdir simulation_data_2d/oblique
     python -m src.drivers.boltzmann_2d --plate 0.2 --kn 0.1 --outdir simulation_data_2d/plate
     python -m src.drivers.boltzmann_2d --plate 3 --kn 0.05 --collisions cubic --outdir simulation_data_2d/plate_Ma3
+    python -m src.drivers.boltzmann_2d --plate 3 --kn 0.05 --collisions cubic --implicit --outdir simulation_data_2d/plate_Ma3_imp
 
 Physical space is (x, y), with Nx x Ny cells. Velocity space is a fixed
 partition of vx x vy cuts (every group spans the whole vz range); a cut at
@@ -45,7 +46,9 @@ Each step:
   2. collision rates: collide() per cell ('mc'), or a deterministic operator,
   3. analytic group fluxes in x and y (transport_2d.group_fluxes),
   4. periodic ghosts, per-group upwind divergence with minmod reconstruction,
-  5. forward Euler.
+  5. forward Euler, or for steady flows integrator='implicit' (--implicit): the linearized
+     backward-Euler step of implicit_2d, whose dt grows far past the explicit limit. It ends when the
+     state stops changing. The path to the steady state is not physical.
 
 Units are the shock driver's: velocity in c_ref, length in lambda_ref,
 time in lambda_ref / c_ref, T = 1 at T_ref, n = 1 at n_ref.
@@ -73,6 +76,7 @@ from joblib import Parallel, delayed, parallel_backend
 from numba import types
 from scipy import special
 
+from ..implicit_2d import ImplicitStep
 from ..physics.collide import collide
 from ..physics.maxent_batch import fit_cells_threaded
 from ..shock_helper import generate_regular_samples
@@ -101,7 +105,11 @@ CONFIG = {
         'dt': None,              # fixed dt instead of the cfl rule (shock_config sets the 1-D driver's)
         't_end': 1.0,
         'theta': 1.0,            # minmod limiter
-        'integrator': 'euler',   # 'euler' (forward Euler, as the 1-D drivers) or 'ssprk2'
+        'integrator': 'euler',   # 'euler' (forward Euler, as the 1-D drivers), 'ssprk2' or 'implicit' (steady flows)
+        'implicit': {'dt_max': 100.0,    # dt starts at twice the explicit limit and grows by this factor per step
+                     'growth': 2.0,
+                     'stop': 2e-4,       # done when a step at dt_max moves less than this fraction of the mass
+                     'max_steps': 100},  # cfl, dt, t_end, t_avg, coll_every and fit_retry are not used
         'rho_floor': 1e-5,
         'ic': 'equilibrium',     # 'equilibrium', 'drift', 'wave', 'shock'
         'ic_shock': None,        # ic='shock': dict(n1, u1, T1, n2, u2, T2, ramp=(xa, xb)), set by shock_config
@@ -479,13 +487,27 @@ def run(cfg=None, outdir=None, verbose=True, max_steps=0):
     elif collisions == 'cubic':
         rates = cubic_collisions(cfg, bounds)
         say(f'cubic pair rates built in {rates.build_time:.0f} s' + (f'; {rates.summary}' if hasattr(rates, 'summary') else ''))
-    n_steps = int(math.ceil(float(sp['t_end']) / dt))
+    integrator = sp.get('integrator', 'euler')
+    if integrator not in ('euler', 'ssprk2', 'implicit'):
+        raise ValueError(f"integrator must be 'euler', 'ssprk2' or 'implicit', not {integrator!r}")
+    implicit = integrator == 'implicit'
+    if implicit:
+        imp = sp['implicit']
+        if cfg['BC']['x'] != 'kinetic' or cfg['BC']['y'] not in ('kinetic', ['wall', 'kinetic'], ('wall', 'kinetic')) or Ny < 2:
+            raise ValueError("integrator 'implicit' needs kinetic edges (y- may be a wall) and Ny > 1")
+        if collisions != 'off' and not (collisions == 'cubic' and sp['cubic']['rank']):
+            raise ValueError("integrator 'implicit' needs collisions 'off' or low-rank 'cubic'")
+        dt = min(2.0 * dt_conv, float(imp['dt_max']))
+        stepper = ImplicitStep(bounds, dx, dy, pos_x, pos_y, walls[0], threads=int(sp.get('fit_threads') or 1))
+        nu = np.zeros((Nx * Ny, G)) if collisions != 'off' else None
+    n_steps = int(imp['max_steps']) if implicit else int(math.ceil(float(sp['t_end']) / dt))
     if max_steps:
         n_steps = min(n_steps, max_steps)
 
     say(f'{Nx}x{Ny} cells, dx {dx:.4g} dy {dy:.4g}; {G} groups; collisions {collisions}, '
         f"n_coll {sp['n_coll']}; ic {sp['ic']}")
-    say(f'dt {dt:.4g} (convective {dt_conv:.4g}, 1/nu {1/nu_max:.4g}), {n_steps} steps to t {n_steps*dt:.4g}')
+    say(f'dt {dt:.4g} (convective {dt_conv:.4g}, 1/nu {1/nu_max:.4g}), '
+        + (f"implicit, dt up to {imp['dt_max']:g}, at most {n_steps} steps" if implicit else f'{n_steps} steps to t {n_steps*dt:.4g}'))
 
     U = initial_state(cfg, bounds, xc, yc)
     if sp.get('restart'):                       # start from a saved state (e.g. another run's U<step>.npy)
@@ -507,16 +529,13 @@ def run(cfg=None, outdir=None, verbose=True, max_steps=0):
 
     hist = {k: [] for k in ('t', 'mass', 'px', 'py', 'e', 'dev_max', 'n_fail', 'cons')}
     wall_t0 = time.perf_counter()
-    integrator = sp.get('integrator', 'euler')
-    if integrator not in ('euler', 'ssprk2'):
-        raise ValueError(f"integrator must be 'euler' or 'ssprk2', not {integrator!r}")
-    coll_every = int(sp.get('coll_every') or 1)
+    coll_every = 1 if implicit else int(sp.get('coll_every') or 1)
     if coll_every > 1 and integrator != 'euler':
         raise ValueError('coll_every > 1 is for steady runs with the euler integrator')
-    if coll_every * dt > 0.5 / nu_max and collisions != 'off':
+    if coll_every * dt > 0.5 / nu_max and collisions != 'off' and not implicit:
         raise ValueError(f'coll_every dt = {coll_every*dt:.3g} exceeds half a collision time (1/nu = {1/nu_max:.3g})')
 
-    fit_threads, retry = int(sp.get('fit_threads') or 1), int(sp.get('fit_retry') or 1)
+    fit_threads, retry = int(sp.get('fit_threads') or 1), 1 if implicit else int(sp.get('fit_retry') or 1)
     pool = ThreadPoolExecutor(fit_threads)
     failed = np.zeros((Nx * Ny, G), bool)       # groups above the density floor whose last fit failed
     turn = np.arange(Nx * Ny * G).reshape(Nx * Ny, G) % retry
@@ -537,7 +556,7 @@ def run(cfg=None, outdir=None, verbose=True, max_steps=0):
         elif collisions == 'mc':
             k = collision_rates(Uf, lam, ok, bounds, cfg, step)
         elif collisions in ('slab', 'cubic'):
-            k = rates(Uf, lam, ok)
+            k = rates(Uf, lam, ok, nu) if implicit else rates(Uf, lam, ok)
         else:
             k = np.zeros_like(Uf)
         if sp.get('zero_py_rates'):
@@ -552,11 +571,14 @@ def run(cfg=None, outdir=None, verbose=True, max_steps=0):
 
     last_rhs = {}
     wall_flux = {}                              # wall-face y-fluxes of the last stage
-    t_avg = sp.get('t_avg')
+    t_avg = None if implicit else sp.get('t_avg')
     avg = dict(n=0, U=np.zeros_like(U))
     is_plate = 'PLATE' in cfg
     if is_plate:
         hist['Cd'] = []
+    if implicit:
+        hist.update(change=[], sweeps=[])
+    t = 0.0
 
     def check_finite(U_new, U_prev, lam_prev, step):
         """Stop at the first non-finite state, saving the pre-step state, its warm-start
@@ -565,7 +587,7 @@ def run(cfg=None, outdir=None, verbose=True, max_steps=0):
             return
         parts = {k_: int((~np.isfinite(v)).sum()) for k_, v in last_rhs.items()}
         where = np.argwhere(~np.isfinite(U_new))[:10].tolist()
-        msg = f'non-finite state after step {step} (t {step*dt:.4f}): non-finite entries per term {parts}, first (ix, iy, g, m) {where}'
+        msg = f'non-finite state after step {step} (t {t:.4f}): non-finite entries per term {parts}, first (ix, iy, g, m) {where}'
         if outdir:
             path = os.path.join(outdir, f'nan_dump_step{step}.npz')
             np.savez(path, U_prev=U_prev, lam_prev=lam_prev, step=step, **last_rhs)
@@ -576,7 +598,17 @@ def run(cfg=None, outdir=None, verbose=True, max_steps=0):
         Uf = U.reshape(Nx * Ny, G, 5)            # pre-step state, for the fit-failure count
         U_prev, lam_prev = U, lam_cache
         k1, lam, ok, out1 = rhs(U, step, lam_cache)
-        if integrator == 'euler':
+        t = t + dt if implicit else step * dt
+        done = step == n_steps
+        if implicit:
+            dU, out2, sweeps = stepper(U, lam, ok, k1, dt, last_rhs['coll'], None if nu is None else nu.reshape(Nx, Ny, G))
+            U = U + dU
+            lam_cache = lam
+            outflow += dt * (out1 + out2)
+            change = float(np.abs(dU[..., 0]).sum() / U[..., 0].sum())
+            done = done or (dt >= imp['dt_max'] and change < imp['stop'])
+            dt = min(dt * float(imp['growth']), float(imp['dt_max']))
+        elif integrator == 'euler':
             U = U + dt * k1
             lam_cache = lam
             outflow += dt * out1
@@ -588,36 +620,45 @@ def run(cfg=None, outdir=None, verbose=True, max_steps=0):
             U = 0.5 * U + 0.5 * (U1 + dt * k2)
             outflow += 0.5 * dt * (out1 + out2)
         check_finite(U, U_prev, lam_prev, step)
-        if t_avg is not None and step * dt >= t_avg:
+        if t_avg is not None and t >= t_avg:
             avg['n'] += 1
             avg['U'] += U
             for key, H in wall_flux.items():
                 avg[key] = avg.get(key, 0.0) + H
 
-        if step % every == 0 or step == n_steps:
+        if step % every == 0 or done or implicit:
             tot = U.sum(axis=(0, 1, 2)) * cell_area
             dev = float(np.max(np.abs(U[..., 0] - U0[..., 0]) / U0[..., 0]))
             n_fail = int((~ok & (Uf[:, :, 0] > sp['rho_floor'])).sum())
             rel = (tot - tot0) / np.where(np.abs(tot0) > 1e-14, np.abs(tot0), 1.0)
             # conservation with open edges: change of the totals + what left
             cons = float(np.max(np.abs(tot - tot0 + outflow)[[0, 1, 2, 4]] / np.abs(tot0[[0, 4]]).max()))
-            for key, v in zip(hist, (step * dt, rel[0], tot[1] - tot0[1], tot[2] - tot0[2], rel[4], dev, n_fail, cons)):
+            for key, v in zip(hist, (t, rel[0], tot[1] - tot0[1], tot[2] - tot0[2], rel[4], dev, n_fail, cons)):
                 hist[key].append(v)
             plate_msg = ''
             if is_plate:
                 hist['Cd'].append(plate_surface(cfg, wall_flux['y-'], xc)['Cd'])
                 plate_msg = f"Cd {hist['Cd'][-1]:.4f}  "
-            say(f't {step*dt:7.3f}  {plate_msg}mass {rel[0]:+.2e}  dpx {tot[1]-tot0[1]:+.2e}  dpy {tot[2]-tot0[2]:+.2e}  '
+            if implicit:
+                hist['change'].append(change)
+                hist['sweeps'].append(sweeps)
+                plate_msg = f'step {step}  change {change:.1e}  {plate_msg}'
+            say(f't {t:7.3f}  {plate_msg}mass {rel[0]:+.2e}  dpx {tot[1]-tot0[1]:+.2e}  dpy {tot[2]-tot0[2]:+.2e}  '
                 f'e {rel[4]:+.2e}  cons {cons:.1e}  max|dn_g|/n_g {dev:.2e}  fit fails {n_fail}  '
                 f'({time.perf_counter()-wall_t0:.0f} s)', flush=True)
             if outdir:
-                np.save(os.path.join(outdir, f'U{step}.npy'), U)
+                if step % every == 0 or done:
+                    np.save(os.path.join(outdir, f'U{step}.npy'), U)
                 np.savez(os.path.join(outdir, 'history.npz'), **{k_: np.array(v) for k_, v in hist.items()})
                 if avg['n']:
                     np.savez(os.path.join(outdir, 'average.npz'), xc=xc, yc=yc, n=avg['n'],
                              **{k_: v / avg['n'] for k_, v in avg.items() if k_ != 'n'})
+        if done:
+            break
 
-    return dict(U=U, U0=U0, bounds=bounds, dt=dt, dx=dx, dy=dy, xc=xc, yc=yc, n_steps=n_steps,
+    if implicit and not (n_steps == 0 or change < imp['stop']):
+        say(f"NOT steady after {step} steps: the last one moved {change:.1e} of the mass (stop: {imp['stop']:g})")
+    return dict(U=U, U0=U0, bounds=bounds, dt=dt, dx=dx, dy=dy, xc=xc, yc=yc, n_steps=step if n_steps else 0,
                 outflow=outflow, wall_flux=wall_flux,
                 average={k_: v / avg['n'] for k_, v in avg.items() if k_ != 'n'} if avg['n'] else None, hist={k_: np.array(v) for k_, v in hist.items()})
 
@@ -664,6 +705,7 @@ def main(argv=None):
     ap.add_argument('--collisions', choices=['mc', 'cubic', 'slab', 'off'])
     ap.add_argument('--vx-cuts', help='comma-separated, must include 0')
     ap.add_argument('--vy-cuts', help='comma-separated, must include 0')
+    ap.add_argument('--implicit', action='store_true', help="integrator='implicit', for steady flows (the plate)")
     ap.add_argument('--t-end', type=float)
     ap.add_argument('--max-steps', type=int, default=0)
     ap.add_argument('--outdir')
@@ -681,6 +723,8 @@ def main(argv=None):
         sp['t_end'] = a.t_end
     if a.collisions:
         sp['collisions'] = a.collisions
+    if a.implicit:
+        sp['integrator'] = 'implicit'
     run(cfg, outdir=a.outdir, max_steps=a.max_steps)
 
 
