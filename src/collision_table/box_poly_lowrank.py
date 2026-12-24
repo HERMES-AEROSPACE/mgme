@@ -216,13 +216,15 @@ def _select(X, m, rng):
 class BoxPolyLowRankRates(BoxPolyRates):
     """Collision rates (N, G, 5), called as BoxDeltaRates(U, lam, ok).
 
-    rank: R of the gain, 0: pair by pair; n_pair: labelled training mixtures per pair; loss_tol: relative truncation
+    rank: R of the gain, 0: pair by pair; n_pair: labelled training mixtures per pair
+    (None: 400, or 200 at rank 0, where the errors of the pair fits are not amplified by the low-rank step); loss_tol: relative truncation
     of each group's loss; n_iter: most ALS sweeps; relax_share: groups
     below the first density share relax to the Maxwellian, above the second use the low-rank rate."""
 
-    def __init__(self, full, states, rank=512, n_pair=400, loss_tol=1e-3, n_iter=300, n_refit=4000, relax_share=(1e-6, 1e-5), **kw):
+    def __init__(self, full, states, rank=512, n_pair=None, loss_tol=1e-3, n_iter=300, n_refit=4000, relax_share=(1e-6, 1e-5), **kw):
         self.relax_share = tuple(float(x) for x in relax_share)
-        self.rank, self.n_pair, self.loss_tol, self.n_iter = int(rank), int(n_pair), float(loss_tol), int(n_iter)
+        self.rank, self.loss_tol, self.n_iter = int(rank), float(loss_tol), int(n_iter)
+        self.n_pair = int(n_pair) if n_pair is not None else 400 if self.rank else 200
         self._states0, self._n_refit, self._seed = states, int(n_refit), int(kw.get('seed', 0))
         super().__init__(full, states, **kw)
         self.summary = ((f'gain rank {self.rank}, tensor error {self.tensor_error:.4f}, ' if self.rank else 'gain pair by pair, ') +

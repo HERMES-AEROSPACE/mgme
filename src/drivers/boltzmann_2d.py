@@ -233,7 +233,8 @@ def shock_config(mach=None, vx_cuts=None, vy_cuts=(), Ny=1, dy=None, angle=0.0, 
                                     n_sigma=float(S1D['n_sigma']), n_fine=int(S1D['n_fine']),
                                     n_coll=int(S1D['n_coll']), rho_floor=float(THRESHOLDS['cell_rho_floor']),
                                     zero_py_rates=len(vy_cuts) == 0 and y_shift == 0, mach=Ma)
-    cfg['SIMULATION_PARAMS']['implicit']['dt_max'] = 10.0     # 5 to 100 give the same profile; 10 took the fewest steps
+    # dt_max: 5 to 100 give the same profile, 10 took the fewest steps; stop: at 2e-4 the thickness is still 0.2% off
+    cfg['SIMULATION_PARAMS']['implicit'].update(dt_max=10.0, stop=2e-5)
     return cfg
 
 
