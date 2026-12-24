@@ -105,3 +105,30 @@ def test_low_rank_pair_rates(teacher):
         assert np.abs(k[c] - ref[c]).max() < 0.03 * np.abs(ref[c]).max()
     assert np.abs(k[2]).max() < 1e-7
     assert np.abs(k.sum(1)).max() < 1e-11
+
+
+def test_compact_gain_tensor():
+    """The gain tensor held as products per pair acts as the full symmetric array, and so does its Tucker core."""
+    from concurrent.futures import ThreadPoolExecutor
+    from src.collision_table.box_poly_lowrank import BoxPolyLowRankRates
+    G, J, rng = 5, 4, np.random.default_rng(0)                          # 4 monomials: 1 and three of degree 1, products up to degree 1
+    pi, pj = np.array([(i, j) for i in range(J) for j in range(J) if (i > 0) + (j > 0) <= 1]).T
+    op = object.__new__(BoxPolyLowRankRates)
+    op.bounds, op.threads, op.pool = np.zeros((G, 6)), 2, ThreadPoolExecutor(2)
+    op.iu, op.ju = np.triu_indices(G)
+    op._index(pi, pj, J)
+    T = rng.standard_normal((op.iu.size, pi.size, 4 * G)).astype(np.float32)
+    full = np.zeros((G, J, G, J, 4 * G))
+    for p, (b, c) in enumerate(zip(op.iu, op.ju)):
+        X = np.zeros((J, J, 4 * G))
+        X[pi, pj] = T[p]
+        full[b, :, c] += 0.5 * X
+        full[c, :, b] += 0.5 * X.transpose(1, 0, 2)
+    for c in range(G):
+        assert np.allclose(op._column(T, c), full[:, :, c][:, pi, pj], atol=1e-6)
+    q = rng.standard_normal((3, G, J))
+    assert np.allclose(op._gain(T, q), np.einsum('nbi,bicjr,ncj->nr', q, full, q), atol=1e-4)
+    P1, P3, C, norm = op._tucker(T, tol=1e-6)
+    F = full.reshape(G * J, G * J, 4 * G)
+    assert np.allclose(np.einsum('ia,jb,rc,abc->ijr', P1, P1, P3, C, optimize=True), F, atol=1e-4)
+    assert np.isclose(norm, np.linalg.norm(F), rtol=1e-5)

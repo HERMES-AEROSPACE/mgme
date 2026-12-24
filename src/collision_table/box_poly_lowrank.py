@@ -25,6 +25,11 @@ where each group's phi has unit second moment over the training mixtures; V is
 then refitted on whole-cell rates of a second set of mixtures, each group's error
 weighed against that group's own collision rate.
 
+The gain tensor is never formed: at degree 3 a pair has 84 products of a monomial of b and one of
+c, not 20 x 20, so T holds (pair, product, output) in single precision (672 G^3 bytes against
+12800 G^3 for the full array). The change to unit second moment is triangular (Cholesky), with the
+monomials in order of degree: that keeps the zeros.
+
 Only n_pair of the training mixtures are labelled for each pair, chosen before labelling by
 their leverage in that pair's fit (see _select). A uniform choice of the same size doubles the
 error of the low-rank gain.
@@ -241,9 +246,10 @@ class BoxPolyLowRankRates(BoxPolyRates):
         for g in np.nonzero(col.any(0))[0]:
             w, V = np.linalg.eigh(phi[:, g].T @ phi[:, g] / len(U))
             w = np.maximum(w, 1e-8 * w[-1])
-            L[g], Li[g] = V * np.sqrt(w), (V / np.sqrt(w)).T
+            L[g] = np.linalg.cholesky((V * w) @ V.T)         # lower triangular: the products stay within the degree
+            Li[g] = np.linalg.inv(L[g])
 
-        T = np.zeros((G, J, G, J, 4 * G))                    # gain; symmetric in the two groups
+        T = np.zeros((NP, pi.size, 4 * G), np.float32)       # gain of pair p, product (monomial pi of iu[p]) x (pj of ju[p])
         TL = np.zeros((G, G, J, J, 4))                       # loss of b with partner c, [b, c, monomial b, monomial c]
 
         # range of the pair gains' mean velocity, energy per particle and variance in each group
@@ -276,12 +282,11 @@ class BoxPolyLowRankRates(BoxPolyRates):
             full = np.zeros((J, J, X.shape[1]))
             full[pi, pj] = X
             full = np.einsum('ik,ijr,jl->klr', L[b], full, L[d], optimize=True)
-            g, lb, lc = full[..., :4 * G], full[..., 4 * G:4 * G + 4], full[..., 4 * G + 4:]
+            T[p] = full[pi, pj, :4 * G]
+            lb, lc = full[..., 4 * G:4 * G + 4], full[..., 4 * G + 4:]
             if b == d:
-                T[b, :, b] = 0.5 * (g + g.transpose(1, 0, 2))
                 TL[b, b] = lb + lc
             else:
-                T[b, :, d], T[d, :, b] = 0.5 * g, 0.5 * g.transpose(1, 0, 2)
                 TL[b, d], TL[d, b] = lb, lc.transpose(1, 0, 2)
             return 0
 
@@ -319,32 +324,91 @@ class BoxPolyLowRankRates(BoxPolyRates):
         self.Q, self.K, self.first = np.ascontiguousarray(np.vstack(Q).T), np.ascontiguousarray(np.concatenate(K)), np.array(first)
 
         # gain
-        sc = np.tile(np.sqrt((T ** 2).reshape(-1, G, 4).mean((0, 1))), G)
-        T = T.reshape(G * J, G * J, 4 * G)
-        T /= sc
+        self._index(pi, pj, J)
+        s2 = sum(self.pool.map(lambda c: (self._column(T, c).astype(float) ** 2).sum((0, 1)), range(G)))
+        sc = np.tile(np.sqrt(s2.reshape(G, 4).mean(0) / (G * J) ** 2), G)
+        T /= sc.astype(np.float32)
         A, B, V = self._als(T)
         V = self._refit(T, A, B, V, sc, Li, n_sigma, floor)
         self.A, self.B = (np.einsum('gji,gjr->gir', Li, X.reshape(G, J, -1)).reshape(G * J, -1) for X in (A, B))
         self.Vt = np.ascontiguousarray((V * sc[:, None]).T)
+
+    def _index(self, pi, pj, J):
+        """Lookups for the products (pi, pj) and the pairs of the gain tensor."""
+        G, ix = len(self.bounds), {ij: k for k, ij in enumerate(zip(pi, pj))}
+        self._pi, self._pj, self._J = pi, pj, J
+        self._swap = np.array([ix[j, i] for i, j in zip(pi, pj)])       # product with its two monomials exchanged
+        self._of = [np.nonzero(pj == j)[0] for j in range(J)]           # products of monomial j of c, by monomial of b
+        self._pair = np.zeros((G, G), int)
+        self._pair[self.iu, self.ju] = np.arange(self.iu.size)
+
+    def _column(self, T, c):
+        """(G, products, 4G): the symmetric gain tensor at second group c, first group b = 0 .. G - 1."""
+        out = np.empty((len(self.bounds),) + T.shape[1:], T.dtype)
+        for b in range(len(out)):
+            X = T[self._pair[min(b, c), max(b, c)]]
+            out[b] = 0.5 * (X + X[self._swap] if b == c else X if b < c else X[self._swap])
+        return out
+
+    def _gain(self, T, p):
+        """Gain (N, 4G) of the cells p (N, G, J) from T, in T's coordinates."""
+        out = np.zeros((len(p), T.shape[2]))
+        for k in range(len(T)):
+            out += (p[:, self.iu[k]][:, self._pi] * p[:, self.ju[k]][:, self._pj]).astype(T.dtype) @ T[k]
+        return out
+
+    def _tucker(self, T, tol=1e-3):
+        """P1 (G J, r1), P3 (4G, r3) and the core C (r1, r1, r3) of T, one column of groups at a time."""
+        G, J, o = len(self.bounds), self._J, T.shape[2]
+        n = G * J
+        rows = [(J * np.arange(G)[:, None] + np.arange(k.size)).ravel() for k in self._of]
+
+        def grams(cs):
+            S1, S3 = [np.zeros((r.size, r.size), np.float32) for r in rows], np.zeros((o, o))
+            for c in cs:
+                Tc = self._column(T, c)
+                for S, k in zip(S1, self._of):
+                    X = Tc[:, k].reshape(-1, o)
+                    S += X @ X.T
+                    S3 += X.T @ X
+            return S1, S3
+
+        S1, S3 = np.zeros((n, n)), np.zeros((o, o))
+        for a, b in self.pool.map(grams, self._split(G, min(self.threads, 8))):     # each worker holds its own S1
+            S3 += b
+            for r, S in zip(rows, a):
+                S1[np.ix_(r, r)] += S
+        P = []
+        for S in (S1, S3):
+            w, v = np.linalg.eigh(S)
+            P.append(v[:, ::-1][:, :_rank(np.maximum(w[::-1], 0.0), tol)].astype(np.float32))
+        P1, P3 = P
+        r1, r3 = P1.shape[1], P3.shape[1]
+
+        def project(c):
+            Tc = self._column(T, c) @ P3
+            return np.stack([P1[r].T @ Tc[:, k].reshape(-1, r3) for r, k in zip(rows, self._of)])
+
+        C, parts = np.zeros((r1, r1, r3), np.float32), self._split(r1, self.threads)
+        for cs in self._split(G, max(1, G // 16)):
+            Y = np.concatenate(list(self.pool.map(project, cs))).reshape(-1, r1 * r3)
+            Pc = P1.reshape(G, J, r1)[cs].reshape(-1, r1)
+
+            def add(i):
+                C[i[0]:i[-1] + 1] += (Pc[:, i].T @ Y).reshape(i.size, r1, r3)
+
+            list(self.pool.map(add, parts))
+        return P1, P3, C, np.sqrt(np.trace(S3))
 
     def _als(self, T):
         """A, B, V with T ~ sum_r A_r B_r V_r, on the Tucker core of T.
 
         The products with the core are single precision (nearly all of the time); the R x R
         systems are solved in double."""
-        n, o = T.shape[1:]
-        nT = np.linalg.norm(T)
-        rows = self._split(n, 4 * self.threads)
-        S1 = sum(self.pool.map(lambda i: T[:, i].reshape(n, -1) @ T[:, i].reshape(n, -1).T, rows))
-        S3 = sum(self.pool.map(lambda i: T[i].reshape(-1, o).T @ T[i].reshape(-1, o), rows))
-        P1, P3 = (np.linalg.eigh(S) for S in (S1, S3))
-        P1, P3 = (v[:, ::-1][:, :_rank(np.maximum(w[::-1], 0.0), 1e-3)] for w, v in (P1, P3))
-        C = np.concatenate(list(self.pool.map(lambda i: np.matmul(P1.T, T[i] @ P3), rows)))      # (n, r1, r3)
+        P1, P3, C, nT = self._tucker(T)
         r1, r3 = P1.shape[1], P3.shape[1]
-        C = (P1.T @ C.reshape(n, -1)).reshape(r1, r1, r3)
-        C = 0.5 * (C + C.transpose(1, 0, 2))
-        nC2, scale = (C ** 2).sum(), np.linalg.norm(C, axis=(1, 2))[:, None]
-        C = C.astype(np.float32)
+        s2 = np.array([(x.astype(float) ** 2).sum() for x in C])
+        nC2, scale = s2.sum(), np.sqrt(s2)[:, None]
         rng, R = np.random.default_rng(self._seed), self.rank
         A, B = (x / np.linalg.norm(x, axis=0) for x in (rng.standard_normal((2, r1, R)) * scale))
         V = np.zeros((r3, R))
@@ -393,16 +457,14 @@ class BoxPolyLowRankRates(BoxPolyRates):
             st = self._states(U, lam, ok)
         finally:
             self.rho_floor = keep
-        n, o = T.shape[1:]
-
-        def gain(p):
-            return np.einsum('nkr,nk->nr', (p @ T.reshape(n, -1)).reshape(len(p), n, o), p)
+        n, o = len(self.bounds) * self._J, T.shape[2]
 
         H, Y, S = 0.0, 0.0, 0.0
         for sign, (W, use) in zip((1.0, -1.0), st):
             raw = self._phi_of(W, use)
-            p = np.einsum('gkj,ngj->ngk', Li, raw).reshape(len(U), n)
-            y = np.concatenate(list(self.pool.map(lambda i: gain(p[i]), self._split(len(U), max(self.threads, len(U) // 50)))))
+            q = np.einsum('gkj,ngj->ngk', Li, raw)
+            p = q.reshape(len(U), n)
+            y = np.concatenate(list(self.pool.map(lambda i: self._gain(T, q[i]), self._split(len(U), max(self.threads, len(U) // 500)))))
             loss = np.empty(raw.shape[:2] + (4,))
             _loss(raw, raw.reshape(len(U), n) @ self.Q, self.first, self.K, loss)
             H, Y, S = H + sign * (p @ A) * (p @ B), Y + sign * y, S + np.abs(loss[:, :, 0])
