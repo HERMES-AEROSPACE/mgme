@@ -5,7 +5,7 @@ import pytest
 from src.collision_table import box_poly_lowrank as LR
 from src.collision_table.box_poly import cell_state, maxwellian_moments
 from src.drivers import boltzmann_2d as D
-from src.implicit_2d import ImplicitStep, jacobians, maxwell_gain
+from src.implicit_2d import ImplicitStep, StripStep, jacobians, maxwell_gain
 from src.physics.maxent_batch import fit_cells_analytic
 from src.transport_2d import group_fluxes, upwind_signs
 
@@ -140,3 +140,54 @@ def test_low_rank_model_reports_its_loss_rate():
     r = m._block(U, lam, ok, nu)
     np.testing.assert_array_equal(r, m._block(U, lam, ok))
     np.testing.assert_allclose(nu, 0.7 * U[:, :, 0].sum(1)[:, None] * np.ones((1, G)), rtol=1e-12)
+
+
+@pytest.fixture
+def shock(bgk):
+    """A developing 45 degree shock on one shifted row: config, state, fit, stepper."""
+    c = D.shock_config(3.0, [-2.0, 0.0, 2.5], [-2.0, 0.0, 2.5], angle=45.0, vel=((-6.5, 7.0), (-6.5, 7.0), (-6.5, 6.5)))
+    c['SIMULATION_PARAMS'].update(collisions='cubic', fit_threads=2)
+    r = D.run(c, verbose=False, max_steps=40)
+    U, b = r['U'], r['bounds']
+    Uf = U.reshape(-1, len(b), 5)
+    lam, ok = fit_cells_analytic(Uf, np.zeros_like(Uf), b, 1e-5, 4.0)
+    return c, U, lam, ok, b, StripStep(b, r['dx'], r['dy'], *upwind_signs(b), c['BC']['y_shift'], threads=2)
+
+
+@pytest.mark.parametrize('shift', [1, 0, -1])
+def test_strip_solves_the_shifted_system_and_conserves(shock, shift):
+    _, U, lam, ok, b, s = shock
+    s.shift = shift
+    R, dt = np.random.default_rng(1).standard_normal(U.shape) * U[..., :1], 50.0
+    dU, out, _ = s(U, lam, ok, R, dt)
+    dx, dy, px, py = s.geom
+    fx, fy = (np.einsum('igab,igb->iga', A, dU[:, 0]) for A in s.jac)
+    X, i = np.pad(fx, ((1, 1), (0, 0), (0, 0))), np.arange(len(fy))
+    HX = np.where(px[:, None], X[:-1], X[1:])
+    below, above = fy[np.clip(i - shift, 0, i[-1])], fy[np.clip(i + shift, 0, i[-1])]        # as transport_2d.shifted_rows
+    div = np.diff(HX, axis=0) / dx + np.where(py[:, None], fy - below, above - fy) / dy
+    assert abs(dU[:, 0] / dt + div - R[:, 0]).max() < 1e-10 * abs(R).max()
+    assert abs((dU / dt - R).sum((0, 1, 2)) * dx * dy + out).max() < 1e-9 * abs(R).sum() * dx * dy
+
+
+def test_implicit_shock_keeps_its_shape_in_the_explicit_scheme(shock, tmp_path):
+    """The profile found by the implicit steps only slides when stepped on explicitly."""
+    c = shock[0]
+    c['SIMULATION_PARAMS'].update(integrator='implicit')
+    i = D.run(c, verbose=False)
+    assert i['n_steps'] < 60 and i['hist']['change'][-1] < 2e-4 and i['hist']['n_fail'][-1] == 0
+    np.save(tmp_path / 'U.npy', i['U'])
+    c['SIMULATION_PARAMS'].update(integrator='euler', t_end=2.0, restart=str(tmp_path / 'U.npy'))
+    e = D.run(c, verbose=False)
+    moved, left = shock[-1].drift(i['U'], e['U'] - i['U'])
+    assert abs(moved) < 0.02 and abs(left).sum() < 2e-4 * i['U'][..., 0].sum()
+
+
+def test_drift_is_the_shift_of_the_profile(shock):
+    s, x = shock[-1], np.arange(200) * shock[-1].geom[0]
+    U = np.zeros((200, 1, 2, 5))
+    f = lambda a: np.stack([2 + np.tanh((x - 20 - a) / 3), 1 - 0.5 * np.tanh((x - 20 - a) / 3)], axis=1)
+    U[:, 0, :, 0], dU = f(0.0), np.zeros_like(U)
+    dU[:, 0, :, 0] = f(0.01) - f(0.0)
+    moved, left = s.drift(U, dU)
+    assert abs(moved / 0.01 - 1) < 0.01 and abs(left).max() < 0.02 * abs(dU).max()

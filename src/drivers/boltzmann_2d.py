@@ -76,7 +76,7 @@ from joblib import Parallel, delayed, parallel_backend
 from numba import types
 from scipy import special
 
-from ..implicit_2d import ImplicitStep
+from ..implicit_2d import ImplicitStep, StripStep
 from ..physics.collide import collide
 from ..physics.maxent_batch import fit_cells_threaded
 from ..shock_helper import generate_regular_samples
@@ -109,6 +109,7 @@ CONFIG = {
         'implicit': {'dt_max': 100.0,    # dt starts at twice the explicit limit and grows by this factor per step
                      'growth': 2.0,
                      'stop': 2e-4,       # done when a step at dt_max moves less than this fraction of the mass
+                                         # (one-row shocks: apart from a shift of the whole profile)
                      'max_steps': 100},  # cfl, dt, t_end, t_avg, coll_every and fit_retry are not used
         'rho_floor': 1e-5,
         'ic': 'equilibrium',     # 'equilibrium', 'drift', 'wave', 'shock'
@@ -231,6 +232,7 @@ def shock_config(mach=None, vx_cuts=None, vy_cuts=(), Ny=1, dy=None, angle=0.0, 
                                     n_sigma=float(S1D['n_sigma']), n_fine=int(S1D['n_fine']),
                                     n_coll=int(S1D['n_coll']), rho_floor=float(THRESHOLDS['cell_rho_floor']),
                                     zero_py_rates=len(vy_cuts) == 0 and y_shift == 0, mach=Ma)
+    cfg['SIMULATION_PARAMS']['implicit']['dt_max'] = 10.0     # 5 to 100 give the same profile; 10 took the fewest steps
     return cfg
 
 
@@ -493,12 +495,17 @@ def run(cfg=None, outdir=None, verbose=True, max_steps=0):
     implicit = integrator == 'implicit'
     if implicit:
         imp = sp['implicit']
-        if cfg['BC']['x'] != 'kinetic' or cfg['BC']['y'] not in ('kinetic', ['wall', 'kinetic'], ('wall', 'kinetic')) or Ny < 2:
-            raise ValueError("integrator 'implicit' needs kinetic edges (y- may be a wall) and Ny > 1")
+        shift = int(cfg['BC'].get('y_shift', 0)) if shifted else 0
+        strip = Ny == 1 and cfg['BC']['y'] in ('periodic', 'shifted') and abs(shift) <= 1
+        if cfg['BC']['x'] != 'kinetic' or not (strip or Ny > 1 and cfg['BC']['y'] in ('kinetic', ['wall', 'kinetic'], ('wall', 'kinetic'))):
+            raise ValueError("integrator 'implicit' needs kinetic edges (y- may be a wall) and Ny > 1, "
+                             "or kinetic x edges and one row, shifted by at most one cell")
         if collisions != 'off' and not (collisions == 'cubic' and sp['cubic']['rank']):
             raise ValueError("integrator 'implicit' needs collisions 'off' or low-rank 'cubic'")
         dt = min(2.0 * dt_conv, float(imp['dt_max']))
-        stepper = ImplicitStep(bounds, dx, dy, pos_x, pos_y, walls[0], threads=int(sp.get('fit_threads') or 1))
+        ft = int(sp.get('fit_threads') or 1)
+        stepper = (StripStep(bounds, dx, dy, pos_x, pos_y, shift, threads=ft) if strip
+                   else ImplicitStep(bounds, dx, dy, pos_x, pos_y, walls[0], threads=ft))
         nu = np.zeros((Nx * Ny, G)) if collisions != 'off' else None
     n_steps = int(imp['max_steps']) if implicit else int(math.ceil(float(sp['t_end']) / dt))
     if max_steps:
@@ -578,6 +585,8 @@ def run(cfg=None, outdir=None, verbose=True, max_steps=0):
         hist['Cd'] = []
     if implicit:
         hist.update(change=[], sweeps=[])
+        if strip:
+            hist['drift'] = []                  # speed of the profile along x
     t = 0.0
 
     def check_finite(U_new, U_prev, lam_prev, step):
@@ -601,11 +610,19 @@ def run(cfg=None, outdir=None, verbose=True, max_steps=0):
         t = t + dt if implicit else step * dt
         done = step == n_steps
         if implicit:
+            if strip:                           # in the frame of the shock
+                frame = stepper.frame(U)
+                k1, out1 = k1 + frame, out1 - frame.sum((0, 1, 2)) * cell_area
             dU, out2, sweeps = stepper(U, lam, ok, k1, dt, last_rhs['coll'], None if nu is None else nu.reshape(Nx, Ny, G))
-            U = U + dU
+            U_old, U = U, U + dU
             lam_cache = lam
             outflow += dt * (out1 + out2)
-            change = float(np.abs(dU[..., 0]).sum() / U[..., 0].sum())
+            moved, dn = stepper.drift(U_old, dU) if strip else (0.0, dU[..., 0])
+            change = float(np.abs(dn).sum() / U[..., 0].sum())
+            if strip:
+                drift = stepper.speed + moved / dt
+                if dt >= imp['dt_max']:         # not during the first transient
+                    stepper.speed = drift
             done = done or (dt >= imp['dt_max'] and change < imp['stop'])
             dt = min(dt * float(imp['growth']), float(imp['dt_max']))
         elif integrator == 'euler':
@@ -643,6 +660,9 @@ def run(cfg=None, outdir=None, verbose=True, max_steps=0):
                 hist['change'].append(change)
                 hist['sweeps'].append(sweeps)
                 plate_msg = f'step {step}  change {change:.1e}  {plate_msg}'
+                if strip:
+                    hist['drift'].append(drift)
+                    plate_msg += f'drift {drift:+.1e}  '
             say(f't {t:7.3f}  {plate_msg}mass {rel[0]:+.2e}  dpx {tot[1]-tot0[1]:+.2e}  dpy {tot[2]-tot0[2]:+.2e}  '
                 f'e {rel[4]:+.2e}  cons {cons:.1e}  max|dn_g|/n_g {dev:.2e}  fit fails {n_fail}  '
                 f'({time.perf_counter()-wall_t0:.0f} s)', flush=True)

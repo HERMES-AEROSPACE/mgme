@@ -22,7 +22,9 @@ turns unphysical; without the cap thin groups stick at small negative densities.
 
 Not time accurate: dt grows to many collision times. A step conserves only to the GMRES
 tolerance and the cap; the steady state is that of the conservative explicit scheme.
-Needs the freestream (kinetic) condition on every edge but y-, which may be a wall.
+Needs the freestream (kinetic) condition on every edge but y-, which may be a wall; or a single row
+of cells, periodic or shifted-periodic by one cell in y (StripStep: planar and 45 degree shocks).
+There a group can depend on both x neighbours, so each group's system is block tridiagonal, not a sweep.
 """
 import math
 
@@ -308,6 +310,63 @@ def _cap(P, U, K, nu, bounds, keep):
     return cnt.sum()
 
 
+@njit(cache=True, parallel=True)
+def strip_factor(Ax, Ay, nu, dt, dx, dy, px, py, shift):
+    """Block LU of a single row's systems, Ax, Ay (Nx, G, 5, 5): lower and upper blocks and inverse pivots,
+    each (G, Nx, 5, 5). Upstream in y is the cell shift columns away, at the ends the edge column (shifted_rows)."""
+    Nx, G = Ax.shape[:2]
+    Lo, Up, Inv = np.zeros((G, Nx, 5, 5)), np.zeros((G, Nx, 5, 5)), np.zeros((G, Nx, 5, 5))
+    for g in prange(G):
+        sx, sy = (1 if px[g] else -1), (1 if py[g] else -1)
+        D = np.empty((5, 5))
+        for i in range(Nx):
+            for m in range(5):
+                for n in range(5):
+                    D[m, n] = sx * Ax[i, g, m, n] / dx + sy * Ay[i, g, m, n] / dy
+                D[m, m] += 1.0 / dt + nu[i, g]
+            for k, s, A in ((i - sx, sx / dx, Ax), (min(max(i - sy * shift, 0), Nx - 1), sy / dy, Ay)):
+                if not 0 <= k < Nx: continue                    # reservoir: no change
+                T = D if k == i else Lo[g, i] if k < i else Up[g, i]
+                for m in range(5):
+                    for n in range(5): T[m, n] -= s * A[k, g, m, n]
+            if i > 0:                                           # D -= Lo Inv[i-1] Up[i-1]
+                for m in range(5):
+                    for a in range(5):
+                        z = 0.0
+                        for b in range(5): z += Lo[g, i, m, b] * Inv[g, i-1, b, a]
+                        for n in range(5): D[m, n] -= z * Up[g, i-1, a, n]
+            for m in range(5): Inv[g, i, m, m] = 1.0
+            _solve(D, Inv[g, i])
+    return Lo, Up, Inv
+
+
+@njit(cache=True, parallel=True)
+def strip_solve(R, Lo, Up, Inv):
+    """dU (Nx, G, 5) of the systems factored by strip_factor."""
+    Nx, G = R.shape[:2]
+    dU = np.empty_like(R)
+    for g in prange(G):
+        y, r = np.empty((Nx, 5)), np.empty(5)                   # y = Inv (R - Lo y_before)
+        for i in range(Nx):
+            for m in range(5):
+                r[m] = R[i, g, m]
+                if i > 0:
+                    for n in range(5): r[m] -= Lo[g, i, m, n] * y[i-1, n]
+            for m in range(5):
+                y[i, m] = 0.0
+                for n in range(5): y[i, m] += Inv[g, i, m, n] * r[n]
+        for i in range(Nx - 1, -1, -1):
+            for m in range(5):
+                r[m] = 0.0
+                if i < Nx - 1:
+                    for n in range(5): r[m] += Up[g, i, m, n] * dU[i+1, g, n]
+            for m in range(5):
+                z = y[i, m]
+                for n in range(5): z -= Inv[g, i, m, n] * r[n]
+                dU[i, g, m] = z
+    return dU
+
+
 class ImplicitStep:
     """dU, net outflow and sweep count of one step; see the module docstring.
 
@@ -332,13 +391,15 @@ class ImplicitStep:
     def _step(self, U, lam, ok, R, dt, k, nu):
         G = U.shape[2]
         Ax, Ay = (A.reshape(U.shape + (5,)) for A in jacobians(U.reshape(-1, G, 5), lam, ok, self.bounds))
-        inv = factor(Ax, Ay, np.zeros(U.shape[:3]) if nu is None else nu, dt, *self.geom)
-        self.A = Ax, Ay, inv
+        self._factor(Ax, Ay, np.zeros(U.shape[:3]) if nu is None else nu, dt)
         if nu is None:
             dU, sweeps = self.solve(R), 1
         else:
             dU, sweeps = self._solve_coupled(U, R, k, nu)
         return dU, self.outflow(dU), sweeps
+
+    def _factor(self, Ax, Ay, nu, dt):
+        self.A = Ax, Ay, factor(Ax, Ay, nu, dt, *self.geom)
 
     def solve(self, R):
         """The system without dG, exactly."""
@@ -376,3 +437,45 @@ class ImplicitStep:
         north, south = f(Ay[:, -1], dU[:, -1])[:, pos_y], f(Ay[:, 0], dU[:, 0])
         south = south[:, ~pos_y] if self.wall is None else self.wall.apply(south)
         return (east.sum((0, 1)) - west.sum((0, 1))) * dy + (north.sum((0, 1)) - south.sum((0, 1))) * dx
+
+
+class StripStep(ImplicitStep):
+    """ImplicitStep for one row of cells (Ny = 1), periodic in y up to a shift of 0 or +-1 cells in x.
+
+    Nothing holds a shock on a strip in place: it may slide at a small constant speed. dU would then never
+    vanish, and the approximate matrix would distort the shape by an amount ~ speed x dt. The driver therefore
+    solves R + speed dU/dx = 0, the steady state in the frame of the shock; speed is updated by drift()."""
+
+    def __init__(self, bounds, dx, dy, pos_x, pos_y, shift=0, **kw):
+        if abs(shift) > 1:
+            raise ValueError('StripStep needs a shift of at most one cell')
+        super().__init__(bounds, dx, dy, pos_x, pos_y, **kw)
+        self.shift, self.speed = int(shift), 0.0
+
+    def frame(self, U):
+        """Rate of change of U seen in the frame that moves with the profile, less that at rest."""
+        return self.speed * np.gradient(U, self.geom[0], axis=0)
+
+    def _factor(self, Ax, Ay, nu, dt):
+        self.jac = Ax[:, 0], Ay[:, 0]
+        self.A = strip_factor(*self.jac, nu[:, 0], dt, *self.geom, self.shift)
+
+    def solve(self, R):
+        return strip_solve(np.ascontiguousarray(R[:, 0]), *self.A)[:, None]
+
+    def drift(self, U, dU):
+        """Distance in x the profile moved in this step (least squares on the group densities), and the
+        density change (Nx, 1, G) left without it."""
+        slope = np.gradient(U[:, 0, :, 0], self.geom[0], axis=0)
+        s = -(dU[:, 0, :, 0] * slope).sum() / max((slope * slope).sum(), 1e-300)
+        return s, dU[..., 0] + s * slope[:, None]
+
+    def outflow(self, dU):
+        dx, dy, pos_x, pos_y = self.geom
+        (Ax, Ay), d = self.jac, dU[:, 0]
+        f = lambda A, i, g: np.einsum('gab,gb->a', A[i, g], d[i, g])
+        out = (f(Ax, -1, pos_x) - f(Ax, 0, ~pos_x)) * dy
+        if self.shift:                                          # y-flux: the last column's leaves, the edge column's enters
+            every = np.ones(len(pos_y), bool)
+            out += self.shift * dx * (f(Ay, -1, every) - f(Ay, 0, every))
+        return out
