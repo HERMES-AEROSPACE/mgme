@@ -115,7 +115,8 @@ CONFIG = {
         'ic': 'equilibrium',     # 'equilibrium', 'drift', 'wave', 'shock'
         'ic_shock': None,        # ic='shock': dict(n1, u1, T1, n2, u2, T2, ramp=(xa, xb)), set by shock_config
         'zero_py_rates': False,  # zero the py collision rates (planar in x: by symmetry they are pure noise)
-        'cubic': {'rank': 1024,      # of the gain (box_poly_lowrank); None: pair by pair (box_poly), ~G^3
+        'cubic': {'rank': None,      # of the gain (box_poly_lowrank); 0: pair by pair, a cheaper setup and dearer calls;
+                                     # None: 0 for implicit runs, 1024 for explicit ones (many more calls)
                   'threads': 32,
                   'n_train': 6000,   # training mixtures of the startup fit
                   'states': None},   # [(ux, uy, T), ...] the flow spans; None: the reservoirs and walls
@@ -500,8 +501,8 @@ def run(cfg=None, outdir=None, verbose=True, max_steps=0):
         if cfg['BC']['x'] != 'kinetic' or not (strip or Ny > 1 and cfg['BC']['y'] in ('kinetic', ['wall', 'kinetic'], ('wall', 'kinetic'))):
             raise ValueError("integrator 'implicit' needs kinetic edges (y- may be a wall) and Ny > 1, "
                              "or kinetic x edges and one row, shifted by at most one cell")
-        if collisions != 'off' and not (collisions == 'cubic' and sp['cubic']['rank']):
-            raise ValueError("integrator 'implicit' needs collisions 'off' or low-rank 'cubic'")
+        if collisions not in ('off', 'cubic'):
+            raise ValueError("integrator 'implicit' needs collisions 'off' or 'cubic'")
         dt = min(2.0 * dt_conv, float(imp['dt_max']))
         ft = int(sp.get('fit_threads') or 1)
         stepper = (StripStep(bounds, dx, dy, pos_x, pos_y, shift, threads=ft) if strip
@@ -701,7 +702,6 @@ def cubic_collisions(cfg, bounds):
     """Per-pair cubic rates for this partition, fitted at startup to the box
     network (collision_table/box_delta) over the states the flow can reach."""
     from ..collision_table.box_delta import BoxDeltaRates
-    from ..collision_table.box_poly import BoxPolyRates
     from ..collision_table.box_poly_lowrank import BoxPolyLowRankRates
     sp = cfg['SIMULATION_PARAMS']
     o = dict(sp['cubic'])
@@ -710,8 +710,8 @@ def cubic_collisions(cfg, bounds):
     if not states:
         raise ValueError("cubic needs 'states': [(ux, uy, T), ...] without reservoirs or walls")
     teacher = BoxDeltaRates(*_vhs(cfg), bounds, sp['rho_floor'], threads=o['threads'])
-    kw = dict(n_train=o['n_train'], n_sigma=sp['n_sigma'], threads=o['threads'])
-    return BoxPolyLowRankRates(teacher, states, rank=o['rank'], **kw) if o['rank'] else BoxPolyRates(teacher, states, **kw)
+    rank = o['rank'] if o['rank'] is not None else 0 if sp.get('integrator') == 'implicit' else 1024
+    return BoxPolyLowRankRates(teacher, states, rank=rank, n_train=o['n_train'], n_sigma=sp['n_sigma'], threads=o['threads'])
 
 
 def main(argv=None):

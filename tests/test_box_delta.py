@@ -90,7 +90,8 @@ def test_polynomial_pair_rates(teacher):
     assert np.abs(k.sum(1)).max() < 1e-11
 
 
-def test_low_rank_pair_rates(teacher):
+@pytest.mark.parametrize('rank', [200, 0])
+def test_low_rank_pair_rates(teacher, rank):
     """The low-rank gain: close to the pair-by-pair polynomial, exact at f = M, conservative."""
     from src.collision_table.box_poly import BoxPolyRates
     from src.collision_table.box_poly_lowrank import BoxPolyLowRankRates
@@ -99,7 +100,7 @@ def test_low_rank_pair_rates(teacher):
     U = _mix(full.bounds, [((1.0, 0.5, 0.0, 1.2), (1.0, -0.3, 0.0, 0.9)), ((2.0, 0.0, 0.0, 1.0), (1.5, 0.4, 0.1, 1.0)),
                            ((0.9, 0.2, 0.0, 1.0), (0.9, 0.2, 0.0, 1.0))])
     lam, ok = fit_cells_analytic(U, np.zeros_like(U), full.bounds, 1e-5, 4.0)
-    op = BoxPolyLowRankRates(full, states, rank=200, n_refit=1000, **kw)
+    op = BoxPolyLowRankRates(full, states, rank=rank, n_refit=1000, **kw)
     k, ref = op(U, lam, ok), BoxPolyRates(full, states, **kw)(U, lam, ok)
     for c in (0, 1):
         assert np.abs(k[c] - ref[c]).max() < 0.03 * np.abs(ref[c]).max()

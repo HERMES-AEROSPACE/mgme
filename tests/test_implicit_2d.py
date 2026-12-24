@@ -119,7 +119,7 @@ def test_unsupported_setups_are_refused(bgk):
         D.run(c, verbose=False)
     c = _cfg()
     c['SIMULATION_PARAMS'].update(collisions='mc', integrator='implicit')
-    with pytest.raises(ValueError, match='low-rank'):
+    with pytest.raises(ValueError, match="'off' or 'cubic'"):
         D.run(c, verbose=False)
 
 
@@ -128,6 +128,7 @@ def test_low_rank_model_reports_its_loss_rate():
     G, bounds = 2, np.array([[-6.0, 0.0, -6.0, 6.0, -6.0, 6.0], [0.0, 6.0, -6.0, 6.0, -6.0, 6.0]])
     m = object.__new__(LR.BoxPolyLowRankRates)                       # constant loss rate 0.7 n per group, no gain
     m.bounds, m.rho_floor, m.relax_share = bounds, 1e-9, (1e-6, 1e-5)
+    m.rank = 1
     m.gmid, m.ghalf, m.gpar, m.gvar = np.zeros((G, 3)), np.ones((G, 3)), np.array([0]), np.array([0])
     m.A = m.B = np.zeros((G, 1))
     m.Vt = np.zeros((1, 4 * G))

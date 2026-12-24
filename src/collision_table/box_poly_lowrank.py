@@ -30,6 +30,9 @@ c, not 20 x 20, so T holds (pair, product, output) in single precision (672 G^3 
 12800 G^3 for the full array). The change to unit second moment is triangular (Cholesky), with the
 monomials in order of degree: that keeps the zeros.
 
+rank = 0 skips the low-rank step: the gain is read from T, pair by pair. The setup is 2 to 5 times cheaper
+and a call dearer (~G^3), which pays below ~1e5 cells x steps: implicit runs.
+
 Only n_pair of the training mixtures are labelled for each pair, chosen before labelling by
 their leverage in that pair's fit (see _select). A uniform choice of the same size doubles the
 error of the low-rank gain.
@@ -57,6 +60,22 @@ def _phi(n, s, mid, half, par, var, out):
             out[c, g, 0] = n[c, g]
             for k in range(1, par.size):
                 out[c, g, k] = out[c, g, par[k]] * v[var[k]]
+
+
+@njit(cache=True, nogil=True)
+def _pair_gain(T, p, iu, ju, pi, pj, out):
+    """out (N, 4G) += sum over pairs k and products q of p[iu[k], pi[q]] p[ju[k], pj[q]] T[k, q]; p (N, G, J)."""
+    N, K = p.shape[0], pi.size
+    F = np.empty((N, K), T.dtype)
+    for k in range(iu.size):
+        a, b = iu[k], ju[k]
+        some = False
+        for c in range(N):
+            for q in range(K):
+                F[c, q] = p[c, a, pi[q]] * p[c, b, pj[q]]
+                some = some or F[c, q] != 0.0
+        if some:
+            out += np.dot(F, T[k])
 
 
 @njit(cache=True, nogil=True)
@@ -197,7 +216,7 @@ def _select(X, m, rng):
 class BoxPolyLowRankRates(BoxPolyRates):
     """Collision rates (N, G, 5), called as BoxDeltaRates(U, lam, ok).
 
-    rank: R of the gain; n_pair: labelled training mixtures per pair; loss_tol: relative truncation
+    rank: R of the gain, 0: pair by pair; n_pair: labelled training mixtures per pair; loss_tol: relative truncation
     of each group's loss; n_iter: most ALS sweeps; relax_share: groups
     below the first density share relax to the Maxwellian, above the second use the low-rank rate."""
 
@@ -206,7 +225,7 @@ class BoxPolyLowRankRates(BoxPolyRates):
         self.rank, self.n_pair, self.loss_tol, self.n_iter = int(rank), int(n_pair), float(loss_tol), int(n_iter)
         self._states0, self._n_refit, self._seed = states, int(n_refit), int(kw.get('seed', 0))
         super().__init__(full, states, **kw)
-        self.summary = (f'gain rank {self.rank}, tensor error {self.tensor_error:.4f}, '
+        self.summary = ((f'gain rank {self.rank}, tensor error {self.tensor_error:.4f}, ' if self.rank else 'gain pair by pair, ') +
                         f'{self.first[-1] / len(self.bounds):.1f} loss fields per group')
 
     # -------------------------------------------------------- training
@@ -282,7 +301,7 @@ class BoxPolyLowRankRates(BoxPolyRates):
             full = np.zeros((J, J, X.shape[1]))
             full[pi, pj] = X
             full = np.einsum('ik,ijr,jl->klr', L[b], full, L[d], optimize=True)
-            T[p] = full[pi, pj, :4 * G]
+            T[p] = full[pi, pj, :4 * G] if self.rank else X[:, :4 * G]
             lb, lc = full[..., 4 * G:4 * G + 4], full[..., 4 * G + 4:]
             if b == d:
                 TL[b, b] = lb + lc
@@ -325,6 +344,9 @@ class BoxPolyLowRankRates(BoxPolyRates):
 
         # gain
         self._index(pi, pj, J)
+        if not self.rank:                                    # T acts on phi itself
+            self.T = T
+            return
         s2 = sum(self.pool.map(lambda c: (self._column(T, c).astype(float) ** 2).sum((0, 1)), range(G)))
         sc = np.tile(np.sqrt(s2.reshape(G, 4).mean(0) / (G * J) ** 2), G)
         T /= sc.astype(np.float32)
@@ -351,10 +373,9 @@ class BoxPolyLowRankRates(BoxPolyRates):
         return out
 
     def _gain(self, T, p):
-        """Gain (N, 4G) of the cells p (N, G, J) from T, in T's coordinates."""
+        """Gain (N, 4G) of the cells p (N, G, J) from T, in T's coordinates (rank 0: p = phi)."""
         out = np.zeros((len(p), T.shape[2]))
-        for k in range(len(T)):
-            out += (p[:, self.iu[k]][:, self._pi] * p[:, self.ju[k]][:, self._pj]).astype(T.dtype) @ T[k]
+        _pair_gain(T, np.ascontiguousarray(p), self.iu, self.ju, self._pi, self._pj, out)
         return out
 
     def _tucker(self, T, tol=1e-3):
@@ -490,11 +511,12 @@ class BoxPolyLowRankRates(BoxPolyRates):
         for W, use in states:
             phi = self._phi_of(W, use)
             flat, x = phi.reshape(N, -1), np.empty((N, G, 4))
-            gain.append((flat @ self.A) * (flat @ self.B))
+            gain.append((flat @ self.A) * (flat @ self.B) if self.rank else self._gain(self.T, phi))
             _loss(phi, flat @ self.Q, self.first, self.K, x)
             _loss_beyond_range(W, use, self.gmid, self.ghalf, self.bounds, x)
             loss.append(x)
-        D, C = ((gain[0] - gain[1]) @ self.Vt).reshape(N, G, 4), np.empty((N, G, 4))
+        D = gain[0] - gain[1]
+        D, C = (D @ self.Vt if self.rank else D).reshape(N, G, 4), np.empty((N, G, 4))
         _realizable(D, loss[1], self.glo, self.ghi, self.gvmin, C)
         C -= loss[0]
         _relax_small(U, states[1][0], loss[1], self.relax_share, C)
