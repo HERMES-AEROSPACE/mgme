@@ -136,8 +136,8 @@ def test_index_matches_scan_next_to_edges(name):
 
 @pytest.mark.parametrize('name', PARTITIONS)
 def test_outer_faces_and_outside(name):
-    """The clamp in collide() puts velocities exactly on the outer faces,
-    which only one leaf touches, so both lookups must agree there. Points
+    """Only one leaf touches an outer face, so both lookups must agree there
+    (collide() accepts velocities up to and including the box faces). Points
     outside every box go to leaf 0, as the scan's fallback did."""
     bounds = PARTITIONS[name]
     rng = np.random.default_rng(3)
@@ -203,3 +203,41 @@ def test_dispatcher_threshold():
         C.seed_collide(5)
         ref = np.array(C._collide_scan(*args))
         assert np.array_equal(via, ref)
+
+
+@pytest.mark.parametrize('kernel', ['_collide_scan', '_collide_index'])
+def test_gains_stay_inside_their_box(kernel):
+    """Narrow, empty end slabs next to a hot gas: they only gain, so the mean
+    of the gain must lie inside the slab. Crediting particles that leave the
+    velocity box to the end slabs put it outside."""
+    bounds = vx_slabs([-DOM + 0.05, 0.0, DOM - 0.05])
+    X, Y, Z, w = _state(bounds, n_side=30)
+    w = np.where(np.abs(X) < DOM - 0.05, np.exp(-(X**2 + Y**2 + Z**2) / 4.0), 0.0)
+    w /= w.sum()
+    C.seed_collide(3)
+    n, px, _, _, e = np.array(getattr(C, kernel)(
+        X, Y, Z, w, len(w), bounds, len(bounds), 200000,
+        -DOM, DOM, -DOM, DOM, -DOM, DOM, KEY_TYPE, 1.0, 1.0, 1.0))
+    for g in (0, 3):
+        assert n[g] > 0
+        assert bounds[g, 0] <= px[g] / n[g] <= bounds[g, 1]
+        assert e[g] / n[g] <= 3 * DOM**2
+    for tot, scale in ((n, n), (px, px), (e, e)):
+        assert abs(tot.sum()) < 1e-11 * np.abs(scale).max()
+
+
+def test_truncated_maxwellian_is_stationary():
+    """A Maxwellian cut off at the box is the equilibrium: every group's mean
+    rate is zero within its sampling error, in a box only ~2 thermal speeds
+    wide, where crediting outside particles to the end groups is far off."""
+    bounds = vx_slabs([-2.0, -1.0, 0.0, 1.0, 2.0])
+    m = -DOM + 2 * DOM * (np.arange(60) + 0.5) / 60
+    X, Y, Z = (a.ravel() for a in np.meshgrid(m, m, m, indexing='ij'))
+    w = np.exp(-(X**2 + Y**2 + Z**2) / 4.0)
+    w /= w.sum()
+    C.seed_collide(8)
+    r = np.array([C.collide(X, Y, Z, w, len(w), bounds, len(bounds), 50000,
+                            -DOM, DOM, -DOM, DOM, -DOM, DOM, KEY_TYPE,
+                            1.0, 1.0, 1.0) for _ in range(40)])[:, [0, 1, 4]]
+    z = r.mean(0) / (r.std(0, ddof=1) / np.sqrt(len(r)))
+    assert np.abs(z).max() < 5.0

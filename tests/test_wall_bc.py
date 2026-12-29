@@ -70,6 +70,35 @@ def test_box_flux_matches_calc_flux_analytical(transverse):
     assert not np.any(got[:, 3])
 
 
+@pytest.mark.parametrize('box, beta, wx', [
+    ((0.0, 0.625), 0.111, 17.5),       # Ma 4, 14 groups: the group that ran away
+    ((0.0, 0.1875), 0.56, 7.8),        # Ma 3, 28 groups
+    ((0.0, 0.625), 0.111, -17.5),
+    ((-1.25, 0.0), 0.02, 78.0),
+    ((0.0, 0.625), 0.111, 4.0),        # near and inside: the closed form
+    ((0.0, 0.625), 0.14, 0.3)])
+def test_flux_with_peak_far_outside_box(box, beta, wx):
+    """The flux matches quadrature however far the fitted peak lies outside the
+    box; erf(b) - erf(a) there is round-off (the flux came out with the wrong sign)."""
+    n, wy, yz = 5e-5, 0.4, 8.0
+    x, w = np.polynomial.legendre.leggauss(200)
+
+    def mean(lo, hi, c, k):
+        v = 0.5 * (lo + hi) + 0.5 * (hi - lo) * x
+        e = -beta * (v - c)**2
+        f = w * np.exp(e - e.max())
+        return (f * v**k).sum() / f.sum()
+
+    x1, x2, x3 = (mean(*box, wx, k) for k in (1, 2, 3))
+    y1, y2, z2 = mean(-yz, yz, wy, 1), mean(-yz, yz, wy, 2), mean(-yz, yz, 0.0, 2)
+    expect = n * np.array([x1, x2, x1 * y1, 0.0, x3 + x1 * (y2 + z2)])
+    bounds = np.array([[*box, -yz, yz, -yz, yz]])
+    lam = np.array([[0.0, 2 * beta * wx, 2 * beta * wy, 0.0, -beta]])
+    U = np.array([[n, n * x1, n * y1, 0.0, n * (x2 + y2 + z2)]])
+    got = calc_flux_analytical(lam, bounds, 1, U, True)[0]
+    assert np.allclose(got, expect, rtol=1e-10, atol=1e-18)
+
+
 # ------------------------------------------------------------ partition checks
 
 def test_mirror_map_and_refusals():

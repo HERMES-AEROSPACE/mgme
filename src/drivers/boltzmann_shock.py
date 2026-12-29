@@ -228,7 +228,9 @@ def run_simulation():
     # try to fit FULL-domain moments into a HALF-domain leaf, which is
     # geometrically infeasible whenever the cell-summed mean velocity
     # falls outside the half-leaf — Newton fails.)
-    n_initial = AMR.get('initial_splits', 0)
+    # A fixed partition (below) makes its own cuts, so it skips these.
+    fixed = os.environ.get('MGME_FIXED_CUTS') or AMR.get('fixed_partition_cuts') is not None
+    n_initial = 0 if fixed else AMR.get('initial_splits', 0)
     for _ in range(n_initial):
         for leaf in root.get_leaves():
             if leaf.can_split(leaf.split_dim):
@@ -246,7 +248,7 @@ def run_simulation():
 
     # Fixed partition: cut the tree at every listed vx and switch runtime AMR
     # off, so the groups never change (what a surrogate trained on one
-    # partition needs). The cuts must include the ones made above.
+    # partition needs). The cuts must include vx = 0.
     # MGME_FIXED_CUTS="c1,c2,..." overrides the config for a run.
     FIXED_CUTS = AMR.get('fixed_partition_cuts')
     if os.environ.get('MGME_FIXED_CUTS'):

@@ -32,6 +32,8 @@ FAR = 3.0           # a peak this many 1/sqrt(beta) outside its box is integrate
 GX, GW = np.polynomial.legendre.leggauss(40)
 
 
+LAM4_MAX = -1e-9      # the erf moments need lam[4] below this
+
 @njit(cache=True, nogil=True)
 def _erf_diff(x0, x1):
     """erf(x1) - erf(x0), from erfc when both lie on one side: a fitted peak far
@@ -166,6 +168,16 @@ def axis_about_peak(lo, hi, w, beta, t):
     t[3] = d * d * d * s3 / s0
     t[4] = d * d * d * d * s4 / s0
     return r, math.log(s0 / g)
+
+
+@njit(cache=True, nogil=True)
+def axis_moments(lo, hi, w, beta, out, t):
+    """out[k] = <v^k>, k = 0..3, of exp(-beta (v - w)^2) on [lo, hi]. t: (5,) work array."""
+    r, _ = axis_about_peak(lo, hi, w, beta, t)
+    out[0] = 1.0
+    out[1] = r + t[1]
+    out[2] = r * r + 2.0 * r * t[1] + t[2]
+    out[3] = r * r * r + 3.0 * r * r * t[1] + 3.0 * r * t[2] + t[3]
 
 
 @njit(cache=True, nogil=True)
@@ -312,7 +324,7 @@ def newton_analytic(U, lam_in, bd, lam, max_iter, tol, accept_floor, decrement, 
 def _fittable(U, bd, rho_floor, n_sigma):
     """The gates a group must pass before it is fitted:
     density floor, realizability discriminant, mean inside the box, and a
-    non-degenerate clipped_sample_window."""
+    non-degenerate sample window (tested with the narrower sqrt(T): no fit yet)."""
     n = U[0]
     if n <= rho_floor:
         return False
@@ -378,8 +390,7 @@ def _group_grid(U, bd, lam, n_sigma, n_fine, gx, gy, gz, ex, ey, ez):
     weight sum is not finite and positive (the group then has no samples)."""
     n = U[0]
     ux = U[1] / n; uy = U[2] / n; uz = U[3] / n
-    T = max(2.0 * (U[4] / n - ux ** 2 - uy ** 2 - uz ** 2) / 3.0, 1e-10)
-    vth = math.sqrt(T)
+    vth = math.sqrt(-1.0 / lam[4]) if lam[4] < 0.0 else math.inf
     lo = np.empty(3); hi = np.empty(3)
     u = (ux, uy, uz)
     for d in range(3):
@@ -389,9 +400,11 @@ def _group_grid(U, bd, lam, n_sigma, n_fine, gx, gy, gz, ex, ey, ez):
         gx[k] = lo[0] + (hi[0] - lo[0]) / n_fine * (k + 0.5)
         gy[k] = lo[1] + (hi[1] - lo[1]) / n_fine * (k + 0.5)
         gz[k] = lo[2] + (hi[2] - lo[2]) / n_fine * (k + 0.5)
-        ex[k] = math.exp(lam[1] * gx[k] + lam[4] * gx[k] * gx[k])
-        ey[k] = math.exp(lam[2] * gy[k] + lam[4] * gy[k] * gy[k])
-        ez[k] = math.exp(lam[3] * gz[k] + lam[4] * gz[k] * gz[k])
+        ex[k] = lam[1] * gx[k] + lam[4] * gx[k] * gx[k]
+        ey[k] = lam[2] * gy[k] + lam[4] * gy[k] * gy[k]
+        ez[k] = lam[3] * gz[k] + lam[4] * gz[k] * gz[k]
+    for e in (ex, ey, ez):             # largest exponent factored out, as there
+        e[:] = np.exp(e - e.max())
     ssum = ex.sum() * ey.sum() * ez.sum()
     if not (np.isfinite(ssum) and ssum > 0.0):
         return False

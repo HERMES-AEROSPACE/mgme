@@ -97,7 +97,7 @@ def test_sample_grids_from_fit():
             if not ok[i, g]:
                 assert nv[g] == 0 and not np.any(w[s]) and not np.any(lam_out[g])
                 continue
-            x, y, z = sample_nodes(clipped_sample_window(U[i, g], BOUNDS[g], N_SIGMA), N_FINE)
+            x, y, z = sample_nodes(clipped_sample_window(U[i, g], lam[i, g, 4], BOUNDS[g], N_SIGMA), N_FINE)
             np.testing.assert_array_equal(xs[s], x)
             np.testing.assert_array_equal(ys[s], y)
             np.testing.assert_array_equal(zs[s], z)
@@ -151,6 +151,20 @@ def test_threaded_fit_is_bit_identical():
                 np.testing.assert_array_equal(a, b)
 
 
+def test_sample_grid_of_a_maxwellian_is_isotropic():
+    """Boxes narrow in vx and vy must not cut the vz tail: the grids of an exact Maxwellian carry no stress."""
+    from src.collision_table.box_poly import maxwellian_moments
+    from src.physics.maxent_batch import cell_diagnostics
+    e = np.array([-6.5, -2.0, 0.0, 1.0, 2.5, 4.0, 7.0])
+    b = np.array([[e[i], e[i + 1], e[j], e[j + 1], -6.5, 6.5] for i in range(6) for j in range(6)])
+    var = 2.0                                                # hot side of the Ma 3 shock
+    U = maxwellian_moments(np.array([3.0]), np.array([[0.68, 0.68, 0.0]]), np.array([var]), b)
+    lam, ok = fit_cells_analytic(U, np.zeros_like(U), b, 1e-5, 4.0)
+    _, tau, q = cell_diagnostics(U, lam, ok, b, 4.0, 30)
+    assert np.abs(tau).max() < 1e-3 * 3.0 * var               # was 5.5e-3 with the window sized by the group temperature
+    assert np.abs(q).max() < 1e-2
+
+
 def test_cell_diagnostics_match_sample_grid():
     """Separable compiled Tx/tau/q == the driver's per-cell sample-grid version."""
     from src.physics.maxent_batch import cell_diagnostics
@@ -194,3 +208,15 @@ def test_realizable_extremes_are_fitted_and_transported(box, lam0):
     Fx, _ = group_fluxes(U, lam, ok, box, fallback=False)
     exact = 1e-3 * np.array([X[1], X[2], X[1] * Y[1], X[1] * Z[1], X[3] + X[1] * (Y[2] + Z[2])])
     np.testing.assert_allclose(Fx[0, 0], exact, rtol=1e-7, atol=1e-12)
+
+
+def test_group_against_its_wall_still_gets_samples():
+    """Mean 0.0055 from a wall at v = 4: exponents near -740 must not leave the group without samples (it would stop colliding)."""
+    from src.physics.maxent_batch import cell_diagnostics
+    box = np.array([[4.0, 7.0, 4.0, 7.0, -6.5, 6.5]])
+    U = np.array([[[0.00033624, 0.00134679, 0.00153004, 0.0, 0.01301423]]])
+    lam, ok = fit_cells_analytic(U, np.zeros_like(U), box, 1e-5, 4.0)
+    assert ok[0, 0]
+    w, nv, lam_out, *_ = generate_regular_samples(U[0], 1, box, lam[0], ok[0], 4.0, 30)
+    assert nv[0] > 0 and np.isclose(w.sum(), U[0, 0, 0], rtol=1e-12) and np.isfinite(lam_out).all()
+    assert np.isfinite(cell_diagnostics(U, lam, ok, box, 4.0, 30)[1]).all()

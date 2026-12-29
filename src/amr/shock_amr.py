@@ -13,7 +13,7 @@ leaf.mu = U[:, g, :].sum(axis=0) at the top of every step.
 import numpy as np
 
 from ..physics.grid import clipped_sample_window, sample_nodes
-from .group import amr_info_loss_threshold
+from .group import amr_info_loss_threshold, fit_maxent_weights
 
 
 def bounds_list_from_leaves(leaves):
@@ -95,7 +95,7 @@ def partition_leaf_moments_per_cell(U_g, lam_g, leaf_bounds,
 
     xb, yb, zb = leaf_bounds
     box = (xb[0], xb[1], yb[0], yb[1], zb[0], zb[1])
-    window = clipped_sample_window(U_g, box, n_sigma)
+    window = clipped_sample_window(U_g, lam_g[4], box, n_sigma)
     if window is None:
         return out
     xhi, yhi, zhi = window[1], window[3], window[5]
@@ -310,3 +310,94 @@ def apply_coarsens(root, U, lam_cache, AMR_cfg, t):
             new_lam.append(lam_cache[:, g:g+1, :])
 
     return np.concatenate(new_U, axis=1), np.concatenate(new_lam, axis=1)
+
+
+# ── vx slabs cut into fixed (vy, vz) boxes (drivers/shock_boxes) ──────────
+# The tree holds whole vx slabs; the cells hold n_t = ny*nz boxes per slab.
+
+def slab_boxes(leaves, ey, ez):
+    """(vx edges, (groups, 6) boxes) of the slabs cut at the ey, ez edges."""
+    ex = np.array([float(l.xbounds[0]) for l in leaves] + [float(leaves[-1].xbounds[1])])
+    boxes = np.array([[ex[i], ex[i+1], ey[j], ey[j+1], ez[k], ez[k+1]]
+                      for i in range(len(leaves))
+                      for j in range(len(ey) - 1) for k in range(len(ez) - 1)])
+    return ex, boxes
+
+
+def halve_boxes(U, lam, ok, xlo, xhi, n_gauss=48, n_sub=4):
+    """Moments (cells, 5) of one box cut at its vx midpoint, as (left, right).
+    The fit is a product over the axes, so only its vx factor is split. Left +
+    right = U exactly. A trace with no fit goes whole to the half that holds
+    its mean."""
+    gx, gw = np.polynomial.legendre.leggauss(n_gauss)
+    mid = .5 * (xlo + xhi)
+    n = np.maximum(U[:, 0], 1e-300)
+    edges = np.concatenate([np.linspace(xlo, mid, n_sub + 1), np.linspace(mid, xhi, n_sub + 1)[1:]])
+    h = .5 * np.diff(edges)
+    x = (h[:, None] * gx + .5 * (edges[1:] + edges[:-1])[:, None]).ravel()
+    w = (h[:, None] * gw).ravel()
+    e = lam[:, 1, None] * x + lam[:, 4, None] * x * x
+    f = np.exp(e - e.max(1, keepdims=True)) * w
+    f /= f.sum(1, keepdims=True)
+    L = x < mid
+    p = f[:, L].sum(1)
+    m1 = (f[:, L] * x[L]).sum(1)
+    m2 = (f[:, L] * x[L]**2).sum(1)
+    transverse = U[:, 4] / n - (f * x * x).sum(1)      # <vy^2 + vz^2>
+    left = np.zeros_like(U)
+    left[:, 0] = n * p
+    left[:, 1] = n * m1
+    left[:, 2] = U[:, 2] * p
+    left[:, 3] = U[:, 3] * p
+    left[:, 4] = n * (m2 + p * transverse)
+    left[~ok] = np.where((U[~ok, 1] < mid * U[~ok, 0])[:, None], U[~ok], 0.)
+    return left, U - left
+
+
+def update_slab_signals(leaves, mu, rates, dt, cfg, step=0):
+    """Update each slab's split signals and return the slabs to split.
+
+    mu (cells, slabs, 5) are the slab moments, rates (cells, slabs, 2, 5) the
+    collision rates of each slab's two vx halves. The rate signal is the sum of
+    the two halves' rates, as a fraction of the cell's moments, at the most
+    active cell. The net rate of the whole slab would cancel when one slab holds
+    both the cold and the hot gas, and that slab might then never split."""
+    total = np.linalg.norm(mu.sum(1), axis=1)
+    rate = np.linalg.norm(rates * dt, axis=3).sum(2) / total[:, None]
+    gamma = cfg['rate_ema_gamma']
+    todo = []
+    for i, leaf in enumerate(leaves):
+        leaf.mu = mu[:, i].sum(0)
+        fit = fit_maxent_weights(leaf.mu, leaf.xbounds, leaf.ybounds, leaf.zbounds, leaf.lam)
+        if fit is not None:
+            leaf.w, leaf.lam, leaf.x_s, leaf.y_s, leaf.z_s = fit
+        r = float(rate[:, i].max())
+        leaf.rate_ema = r if not np.isfinite(leaf.rate_ema) else gamma * leaf.rate_ema + (1 - gamma) * r
+        leaf.accumulate_kl()
+        if leaf.kl_accum > cfg['KL_accum_threshold'] and leaf.rate_ema > cfg['rate_split_threshold']:
+            if leaf.can_split(0):
+                todo.append(i)
+            elif step % 500 == 0:
+                print(f'step {step}: cannot split {leaf.xbounds}: {leaf.split_block_reason(0)}', flush=True)
+    return todo
+
+
+def split_slabs(leaves, todo, U, lam, ok, step):
+    """Split the slabs in todo at their vx midpoints, in the tree and in the
+    cells' boxes. lam, ok must be the fit of this U. Returns (U, lam)."""
+    n_t = U.shape[1] // len(leaves)
+    new_U, new_lam = [], []
+    for i, leaf in enumerate(leaves):
+        sl = slice(n_t * i, n_t * (i + 1))
+        if i not in todo:
+            new_U.append(U[:, sl])
+            new_lam.append(lam[:, sl])
+            continue
+        xlo, xhi = float(leaf.xbounds[0]), float(leaf.xbounds[1])
+        halves = [halve_boxes(U[:, j], lam[:, j], ok[:, j], xlo, xhi) for j in range(sl.start, sl.stop)]
+        new_U += [np.stack([a for a, _ in halves], 1), np.stack([b for _, b in halves], 1)]
+        new_lam += [lam[:, sl]] * 2
+        print(f'step {step}: split vx [{xlo:.4f}, {xhi:.4f}] '
+              f'KL {leaf.kl_accum:.3f} rate {leaf.rate_ema:.2e}', flush=True)
+        leaf.split(step)
+    return np.concatenate(new_U, 1), np.concatenate(new_lam, 1)

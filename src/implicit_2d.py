@@ -32,8 +32,10 @@ import numpy as np
 from numba import get_num_threads, njit, prange, set_num_threads
 from scipy.sparse.linalg import LinearOperator, gmres
 
+from .physics.maxent_batch import LAM4_MAX
+
 XG, WG = np.polynomial.legendre.leggauss(32)
-CONSERVED = (0, 1, 2, 4)        # n, px, py, e (pz = 0 in planar flow)
+CONSERVED = (0, 1, 2, 4)        # n, px, py, e. The cell's pz is 0 in planar flow; a group's is not, with vz cuts
 
 
 @njit(cache=True)
@@ -121,7 +123,7 @@ def jacobians(U, lam, ok, bounds):
         c, M2 = np.empty(3), np.empty((5, 5))
         for g in range(G):
             bd, l = bounds[g], lam[i, g]
-            if not ok[i, g] or l[4] >= 0.0 or U[i, g, 0] <= 0.0:
+            if not ok[i, g] or l[4] > LAM4_MAX or U[i, g, 0] <= 0.0:
                 n = U[i, g, 0]
                 ux = min(max(U[i, g, 1] / n, bd[0]), bd[1]) if n > 1e-30 else 0.5 * (bd[0] + bd[1])
                 uy = min(max(U[i, g, 2] / n, bd[2]), bd[3]) if n > 1e-30 else 0.5 * (bd[2] + bd[3])
@@ -254,7 +256,7 @@ def maxwell_gain(U, nu, bounds):
                         P = dT[0] if (c == 3 and t == 0) else du[0] if c == 1 else X[:3]
                         Q = dT[1] if (c == 3 and t == 1) else du[1] if c == 2 else Y[:3]
                         R = dT[2] if (c == 3 and t == 2) else Z[:3]
-                        D[0, c] += P[0]*Q[0]*R[0]; D[1, c] += P[1]*Q[0]*R[0]; D[2, c] += P[0]*Q[1]*R[0]
+                        D[0, c] += P[0]*Q[0]*R[0]; D[1, c] += P[1]*Q[0]*R[0]; D[2, c] += P[0]*Q[1]*R[0]; D[3, c] += P[0]*Q[0]*R[1]
                         D[4, c] += P[2]*Q[0]*R[0] + P[0]*Q[2]*R[0] + P[0]*Q[0]*R[2]
                 for r in range(5):
                     for k in range(4):
@@ -302,7 +304,7 @@ def _cap(P, U, K, nu, bounds, keep):
                 for it in range(12):
                     for m in range(5): q[m] = K[i, j, g, m] + nu[i, j, g] * U[i, j, g, m] + t * P[i, j, g, m]
                     if (q[0] >= keep * max(g0, 0.0) and b[0] * q[0] <= q[1] <= b[1] * q[0] and b[2] * q[0] <= q[2] <= b[3] * q[0]
-                            and q[4] * q[0] >= q[1] * q[1] + q[2] * q[2]): break
+                            and b[4] * q[0] <= q[3] <= b[5] * q[0] and q[4] * q[0] >= q[1] * q[1] + q[2] * q[2] + q[3] * q[3]): break
                     t = 0.5 * t if it < 10 else 0.0
                 if t < 1.0:
                     cnt[i] += 1

@@ -127,10 +127,9 @@ def lookup_group(ex, ey, ez, tx, ty, tz, inv, cell_map, vx, vy, vz):
     exactly on a shared interior face (scan: lower-index leaf; here: the leaf
     on the upper side). Maxent sample nodes are midpoints, strictly interior
     to their leaf (physics.grid.clipped_sample_window), so pre-collision
-    lookups never sit on a face. A post-collision velocity does so with
-    probability zero, except via the clamp, which puts it on an OUTER face
-    that only one leaf touches. A point outside the leaves' bounding box
-    returns 0, as the scan did.
+    lookups never sit on a face, and a post-collision velocity does so with
+    probability zero. A point outside the leaves' bounding box returns 0, as
+    the scan did; collide() rejects such collisions before looking them up.
     """
     if (vx < ex[0] or vx > ex[-1] or vy < ey[0] or vy > ey[-1]
             or vz < ez[0] or vz > ez[-1]):
@@ -199,11 +198,9 @@ def _make_collide(use_index):
                     return g
             return 0
 
-        def clamp_and_find_group(vx, vy, vz):
-            vx_c = np.minimum(np.maximum(vx, CX_LB), CX_UB)
-            vy_c = np.minimum(np.maximum(vy, CY_LB), CY_UB)
-            vz_c = np.minimum(np.maximum(vz, CZ_LB), CZ_UB)
-            return find_group(vx_c, vy_c, vz_c)
+        def outside(vx, vy, vz):
+            return (vx < CX_LB or vx > CX_UB or vy < CY_LB or vy > CY_UB
+                    or vz < CZ_LB or vz > CZ_UB)
 
         # --- Generate collision pairs ---
         nonzero_indices = np.where(weights > 1e-12)[0]
@@ -289,9 +286,18 @@ def _make_collide(use_index):
             vy2p = V_y + gyp
             vz2p = V_z + gzp
 
+            # A collision that sends either particle out of the velocity box is
+            # rejected whole: no loss, no gain, so all five moments stay exact.
+            # n_actual still counts it (a null collision). Crediting it to the
+            # nearest end group instead pulls that group's mean out of its box
+            # once the group is narrower than the typical overshoot; the group
+            # then cannot be fitted, and gains mass it never loses.
+            if outside(vx1p, vy1p, vz1p) or outside(vx2p, vy2p, vz2p):
+                continue
+
             # Post-collision groups
-            g1r = clamp_and_find_group(vx1p, vy1p, vz1p)
-            g2r = clamp_and_find_group(vx2p, vy2p, vz2p)
+            g1r = find_group(vx1p, vy1p, vz1p)
+            g2r = find_group(vx2p, vy2p, vz2p)
 
             # Single collision weight — used for BOTH loss and gain
             C = 0.5 * W**2 / n_actual * g**(2 - 2*omega) * sigma_coeff_hat
@@ -329,6 +335,9 @@ _collide_index = _make_collide(True)
 def collide(x_sample, y_sample, z_sample, weights, num_valid_samples, bounds_list, n_groups, n_coll,
             CX_LB, CX_UB, CY_LB, CY_UB, CZ_LB, CZ_UB, key_type, sigma_coeff_hat, omega, alpha):
     """Monte Carlo collision step: per-group [n, px, py, pz, e] rates.
+
+    Collisions that would leave the box [CX_LB, CX_UB] x ... are rejected, so
+    the equilibrium is the Maxwellian truncated to the box.
 
     Plain-Python dispatcher over two compiled kernels that differ only in the
     group lookup (see SCAN_MAX_GROUPS). Both draw from numba's RNG, so

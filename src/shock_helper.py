@@ -6,6 +6,7 @@ import math
 from scipy import special
 
 from .physics.grid import clipped_sample_window, sample_nodes
+from .physics.maxent_batch import axis_moments
 
 
 def _maxwellian_moments_box(n, u, T, xlo, xhi, ylo, yhi, zlo, zhi):
@@ -108,6 +109,7 @@ def calc_flux_analytical(lam_cache, bounds_list, num_groups, U_i, transverse=Fal
     fallback=True it gets _fallback_flux (advection at its box-clamped mean).
     """
     flux = np.zeros((num_groups, 5))
+    mx = np.empty(4); my = np.empty(4); mz = np.empty(4); work = np.empty(5)
 
     for g in range(num_groups):
         lam = lam_cache[g]
@@ -116,76 +118,20 @@ def calc_flux_analytical(lam_cache, bounds_list, num_groups, U_i, transverse=Fal
                 _fallback_flux(U_i[g], bounds_list[g, 0], bounds_list[g, 1], transverse, flux[g])
             continue
 
+        # <v^k> per axis, integrated about the peak or the wall nearest it. A
+        # hot, slightly tilted group has its peak far outside its box, where
+        # erf(b) - erf(a) is round-off: that gave fluxes of the wrong sign and
+        # threw the group's mean out of its box in one step.
         beta = -lam[4]
-        wx   = -lam[1] / (2.0 * lam[4])
-        wy   = -lam[2] / (2.0 * lam[4])
-        wz   = -lam[3] / (2.0 * lam[4])
-
-        xlo = bounds_list[g, 0];  xhi = bounds_list[g, 1]
-        ylo = bounds_list[g, 2];  yhi = bounds_list[g, 3]
-        zlo = bounds_list[g, 4];  zhi = bounds_list[g, 5]
-
-        # --- x ---
-        ax = xlo - wx;  bx = xhi - wx
-        eax = np.exp(-beta * ax**2)
-        ebx = np.exp(-beta * bx**2)
-        erf_x = math.erf(np.sqrt(beta) * bx) - math.erf(np.sqrt(beta) * ax)
-        exp_x = eax - ebx
-
-        I0x = 0.5 * np.sqrt(np.pi / beta) * erf_x
-        I1x = wx * I0x + 1.0 / (2.0 * beta) * exp_x
-        I2x = (wx**2 * I0x
-               + (wx / beta) * exp_x
-               + 1.0 / (2.0 * beta) * (ax * eax - bx * ebx)
-               + 0.5 * np.sqrt(np.pi / beta) * 1.0 / (2.0 * beta) * erf_x)
-        I3x = (wx**3 * I0x
-               + (3.0*wx**2/(2.0*beta) + 1.0/(2.0*beta**2)) * exp_x
-               + 3.0*wx * 0.5*np.sqrt(np.pi / beta) * 1.0 / (2.0 * beta) * erf_x
-               + 1.0 / (2.0 * beta) * ((ax**2 + 3.0*wx*ax) * eax - (bx**2 + 3.0*wx*bx) * ebx))
-
-        # --- y ---
-        ay = ylo - wy;  by = yhi - wy
-        eay = np.exp(-beta * ay**2)
-        eby = np.exp(-beta * by**2)
-        erf_y = math.erf(np.sqrt(beta) * by) - math.erf(np.sqrt(beta) * ay)
-        exp_y = eay - eby
-
-        I0y = 0.5 * np.sqrt(np.pi / beta) * erf_y
-        I1y = wy * I0y + 1.0 / (2.0 * beta) * exp_y
-        I2y = (wy**2 * I0y
-               + (wy / beta) * exp_y
-               + 1.0 / (2.0 * beta) * (ay * eay - by * eby)
-               + 0.5 * np.sqrt(np.pi / beta) * 1.0 / (2.0 * beta) * erf_y)
-
-        # --- z ---
-        az = zlo - wz;  bz = zhi - wz
-        eaz = np.exp(-beta * az**2)
-        ebz = np.exp(-beta * bz**2)
-        erf_z = math.erf(np.sqrt(beta) * bz) - math.erf(np.sqrt(beta) * az)
-        exp_z = eaz - ebz
-
-        I0z = 0.5 * np.sqrt(np.pi / beta) * erf_z
-        I1z = wz * I0z + 1.0 / (2.0 * beta) * exp_z
-        I2z = (wz**2 * I0z
-               + (wz / beta) * exp_z
-               + 1.0 / (2.0 * beta) * (az * eaz - bz * ebz)
-               + 0.5 * np.sqrt(np.pi / beta) * 1.0 / (2.0 * beta) * erf_z)
-
-        # Skip if mean velocity is outside group bounds (erf_x/y/z ≈ 0 → I0 = 0)
-        if I0x <= 0.0 or I0y <= 0.0 or I0z <= 0.0:
-            if fallback:
-                _fallback_flux(U_i[g], bounds_list[g, 0], bounds_list[g, 1], transverse, flux[g])
-            continue
-
-        # A from known density
-        A = U_i[g, 0] / (I0x * I0y * I0z)
-
-        flux[g, 0] = A * I1x * I0y * I0z
-        flux[g, 1] = A * I2x * I0y * I0z
+        axis_moments(bounds_list[g, 0], bounds_list[g, 1], 0.5 * lam[1] / beta, beta, mx, work)
+        axis_moments(bounds_list[g, 2], bounds_list[g, 3], 0.5 * lam[2] / beta, beta, my, work)
+        axis_moments(bounds_list[g, 4], bounds_list[g, 5], 0.5 * lam[3] / beta, beta, mz, work)
+        n = U_i[g, 0]
+        flux[g, 0] = n * mx[1]
+        flux[g, 1] = n * mx[2]
         if transverse:
-            flux[g, 2] = A * I1x * I1y * I0z
-        flux[g, 3] = 0.0#A * I1x * I0y * I1z
-        flux[g, 4] = A * (I3x * I0y * I0z + I1x * I2y * I0z + I1x * I0y * I2z)
+            flux[g, 2] = n * mx[1] * my[1]
+        flux[g, 4] = n * (mx[3] + mx[1] * (my[2] + mz[2]))
 
     return flux
 
@@ -344,7 +290,7 @@ def generate_regular_samples(U_i, num_groups, bounds_list, lam_fit, fit_ok, n_si
     which applies the pre-fit gates (density floor, realizability, mean inside
     the box) and solves the analytic (erf-moment) dual for every cell in one
     compiled call. Here each fitted group gets an n_fine^3 grid of midpoint
-    nodes over u +/- n_sigma*sqrt(T), clipped to its box
+    nodes over u +/- n_sigma fitted thermal speeds, clipped to its box
     (physics.grid.clipped_sample_window / sample_nodes), and lam[0] is
     renormalised so the grid weights sum to the group's mass.
 
@@ -366,20 +312,22 @@ def generate_regular_samples(U_i, num_groups, bounds_list, lam_fit, fit_ok, n_si
     for i in range(num_groups):
         if not fit_ok[i]:
             continue
-        window = clipped_sample_window(U_i[i], bounds_list[i], n_sigma)
+        window = clipped_sample_window(U_i[i], lam_fit[i][4], bounds_list[i], n_sigma)
         if window is None:          # fit_cells_analytic applies the same gate
             continue
         lam = lam_fit[i].copy()
         x_slice, y_slice, z_slice = sample_nodes(window, n_fine)
-        with np.errstate(over='ignore', invalid='ignore'):
-            w_shape = np.exp(lam[1]*x_slice + lam[2]*y_slice + lam[3]*z_slice +
-                             lam[4]*(x_slice**2 + y_slice**2 + z_slice**2))
-            ssum = np.sum(w_shape)
+        # largest exponent factored out: a mean close to a wall gives exponents past +-700
+        expo = (lam[1]*x_slice + lam[2]*y_slice + lam[3]*z_slice +
+                lam[4]*(x_slice**2 + y_slice**2 + z_slice**2))
+        top = expo.max()
+        w_shape = np.exp(expo - top)
+        ssum = np.sum(w_shape)
         if not (np.isfinite(ssum) and ssum > 0.0):
             continue
-        lam[0] = np.log(U_i[i, 0]) - np.log(ssum)
+        lam[0] = np.log(U_i[i, 0]) - np.log(ssum) - top
         s, e = int(offsets[i]), int(offsets[i+1])
-        solution = np.exp(lam[0]) * w_shape
+        solution = U_i[i, 0] / ssum * w_shape
         weights[s:e] = solution
         num_valid_samples[i] = np.sum(solution > 1e-12)
         lam_out[i] = lam

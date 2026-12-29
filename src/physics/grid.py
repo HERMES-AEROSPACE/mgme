@@ -14,9 +14,15 @@ def midpoints(lo, hi, n):
     return lo + h * (np.arange(n) + 0.5)
 
 
-def clipped_sample_window(U_g, box, n_sigma):
+def clipped_sample_window(U_g, lam4, box, n_sigma):
     """Per-axis [lo, hi] sample window for one group's maxent fit: the group
-    box `box` = [xlo, xhi, ylo, yhi, zlo, zhi], clipped to u_g +/- n_sigma*sqrt(T_g).
+    box `box` = [xlo, xhi, ylo, yhi, zlo, zhi], clipped to u_g +/- n_sigma*v_th.
+
+    v_th = sqrt(-1/lam4) is the thermal speed of the fitted Gaussian (lam4 its
+    v^2 multiplier), i.e. the true spread along an axis the box does not cut.
+    The group temperature sqrt(T_g) is NOT: it averages in the axes that are
+    cut, so a box narrow in vx and vy lost 0.5% of its vz variance at
+    n_sigma = 4 and read a false stress. lam4 >= 0: the whole box.
 
     Returns None when the group is unfittable (non-positive mass, mean outside
     the box, or a degenerate/empty window), else the 6-tuple.
@@ -54,8 +60,7 @@ def clipped_sample_window(U_g, box, n_sigma):
             and box[4] <= uz <= box[5]):
         return None
 
-    T = max(2.0 * (U_g[4] / n - ux**2 - uy**2 - uz**2) / 3.0, 1e-10)
-    v_th = np.sqrt(T)
+    v_th = np.sqrt(-1.0 / lam4) if lam4 < 0.0 else np.inf
 
     xlo = max(ux - n_sigma * v_th, box[0])
     xhi = min(ux + n_sigma * v_th, box[1])

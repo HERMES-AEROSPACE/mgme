@@ -49,11 +49,10 @@ def run_simulation():
     CY_LB = cy_vec[0];  CY_UB = cy_vec[-1]
     CZ_LB = cz_vec[0];  CZ_UB = cz_vec[-1]
 
-    # collide() clamps post-collision velocities into [CX_LB, CX_UB] etc before
-    # looking up the destination group, so these MUST be the same box the AMR
-    # root covers. If VELOCITY_SPACE were the wider of the two, a clamped
-    # velocity could land outside every leaf and find_group's fallback would
-    # dump its moments into leaf 0.
+    # collide() rejects collisions that leave [CX_LB, CX_UB] etc, so these MUST
+    # be the same box the AMR root covers. If VELOCITY_SPACE were the wider of
+    # the two, an accepted velocity could land outside every leaf and
+    # find_group's fallback would dump its moments into leaf 0.
     if not np.allclose([[CX_LB, CX_UB], [CY_LB, CY_UB], [CZ_LB, CZ_UB]],
                        np.array(MASTER_GRID['bounds'], dtype=float)):
         raise ValueError(
