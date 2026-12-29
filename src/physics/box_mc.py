@@ -321,19 +321,51 @@ def half_rates(U, lam, ok, boxes, ex, ey, ez, n_coll, sigma, omega):
     return R
 
 
+@njit(error_model='numpy')
+def mirror_cell(r, nx, ny, nz):
+    """mirror_average for one cell, in place: r (nx ny nz, 5)."""
+    for s in range(nx):
+        o = s * ny * nz
+        for a in range((ny + 1) // 2):                        # vy -> -vy
+            for c in range(nz):
+                p, q = o + a * nz + c, o + (ny - 1 - a) * nz + c
+                for k in range(5):
+                    w = -1. if k == 2 else 1.
+                    x, y = r[p, k], r[q, k]
+                    r[p, k] = .5 * (x + w * y); r[q, k] = .5 * (y + w * x)
+        for a in range(ny):                                   # vz -> -vz
+            for c in range((nz + 1) // 2):
+                p, q = o + a * nz + c, o + a * nz + nz - 1 - c
+                for k in range(5):
+                    w = -1. if k == 3 else 1.
+                    x, y = r[p, k], r[q, k]
+                    r[p, k] = .5 * (x + w * y); r[q, k] = .5 * (y + w * x)
+        if ny == nz:                                          # vy <-> vz
+            for a in range(ny):
+                for c in range(a + 1):
+                    p, q = o + a * nz + c, o + c * nz + a
+                    for k in range(5):
+                        m = 5 - k if k in (2, 3) else k
+                        if p == q:
+                            continue
+                        x, y = r[p, k], r[q, m]
+                        r[p, k] = r[q, m] = .5 * (x + y)
+                    if p == q:
+                        r[p, 2] = r[p, 3] = .5 * (r[p, 2] + r[p, 3])
+
+
+@njit(parallel=True, error_model='numpy')
+def _mirror(R, nx, ny, nz):
+    out = R.copy()
+    for i in prange(len(out)):
+        mirror_cell(out[i], nx, ny, nz)
+    return out
+
+
 def mirror_average(R, shape):
-    """Average rates over the symmetries of a planar shock: vy -> -vy,
+    """Average rates (cells, nx ny nz, 5) over the symmetries of a planar shock: vy -> -vy,
     vz -> -vz and, with equal cuts, vy <-> vz. shape = (nx, ny, nz)."""
-    r = R.reshape(len(R), *shape, 5).copy()
-    a = r[:, :, ::-1].copy()
-    a[..., 2] *= -1
-    r = .5 * (r + a)
-    a = r[:, :, :, ::-1].copy()
-    a[..., 3] *= -1
-    r = .5 * (r + a)
-    if shape[1] == shape[2]:
-        r = .5 * (r + r.transpose(0, 1, 3, 2, 4)[..., [0, 1, 3, 2, 4]])
-    return r.reshape(R.shape)
+    return _mirror(np.ascontiguousarray(R), *shape)
 
 
 @njit(parallel=True, error_model='numpy')

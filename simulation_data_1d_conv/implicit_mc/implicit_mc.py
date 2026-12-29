@@ -15,13 +15,13 @@ from numba import njit, prange
 from src import config_1d as C
 from src.drivers.shock_boxes import shock_states
 from src.implicit_2d import StripStep, _axis, _solve, maxwell_gain
-from src.physics.box_mc import fit_flux, half_rates, mirror_average, upwind_divergence
+from src.physics.box_mc import _mirror, fit_flux, half_rates, mirror_average, mirror_cell, upwind_divergence
 from src.shock_helper import ic_analytic
 from kernel_grouped import half_rates_s                       # kernel.half_rates_s: the older one, 3x slower, same mean rates
 
 # Compiled code is kept on disk (numba cache). The key is the file of the function itself: after an edit in a file it calls into
 # (physics/maxent_batch.py for fit_flux), delete src/physics/__pycache__/*.nb*.
-for f in (fit_flux, half_rates, upwind_divergence): f.enable_caching()
+for f in (fit_flux, half_rates, upwind_divergence, _mirror): f.enable_caching()
 
 
 @njit(parallel=True, error_model='numpy', cache=True)
@@ -90,6 +90,33 @@ def bgk_rates(U, nu, boxes):
     return K, bad.max()
 
 
+@njit(parallel=True, error_model='numpy', cache=True)
+def fold_rates(Rh, Sh, U, nu, ok, B, nx, ny, nz):
+    """mc_cv's work after the sampling. Rh, Sh: rates and partners' moments on the half groups; B: maxwell_gain.
+    Returns the group rates and the rates of the slabs' vx halves (cells, slabs, 2, 5)."""
+    N, G = U.shape[:2]; nt = ny * nz
+    K, half = np.empty_like(U), np.empty((N, nx, 2, 5))
+    for i in prange(N):
+        r, s = Rh[i].copy(), Sh[i].copy()
+        mirror_cell(r, 2 * nx, ny, nz); mirror_cell(s, 2 * nx, ny, nz)
+        tot = np.zeros(5)
+        for x in range(nx):
+            for h in range(2):
+                for k in range(5):
+                    z = 0.
+                    for t in range(nt): z += r[(2 * x + h) * nt + t, k]
+                    half[i, x, h, k] = z
+            for t in range(nt):
+                g, a, b = x * nt + t, 2 * x * nt + t, (2 * x + 1) * nt + t
+                for k in range(5):
+                    add = nu[i, g] * ((s[a, k] + s[b, k] if ok[i, g] else 0.) - U[i, g, k])
+                    tot[k] += add; K[i, g, k] = r[a, k] + r[b, k] + add
+        for g in range(G):
+            for k in range(5):
+                K[i, g, k] -= B[i, g, k, 0] * tot[0] + B[i, g, k, 1] * tot[1] + B[i, g, k, 2] * tot[2] + B[i, g, k, 3] * tot[4]
+    return K, half
+
+
 def load_ref(ref):
     num = lambda f: int(re.findall(r'bounds(\d+)\.', f)[-1])
     B = np.load(max(glob.glob(ref + '/bounds[0-9]*.npy'), key=num))
@@ -140,17 +167,10 @@ class Shock:
         of the loss noise cancels. A group without a fit is not sampled and has S = 0: it gets its loss -nu U here. Without it
         nothing acted on a group that noise had made negative (no loss, no flux), and it stayed so. The sum over groups of the added term is handed back in Maxwellian shape (conservation)."""
         ex, ey, ez = self.edges
-        nx, nt = len(ex) - 1, (len(ey) - 1) * (len(ez) - 1)
-        out = []
-        for A in half_rates_s(U, lam, ok, self.B, ex, ey, ez, n_coll or self.n_coll, self.sigma, self.omega):
-            A = mirror_average(A, (2*nx, len(ey) - 1, len(ez) - 1))
-            A = A.reshape(len(U), nx, 2, nt, 5)
-            if not out: self.half = A.sum(3)              # rates of the slabs' vx halves, the AMR signal
-            out.append(A.sum(2).reshape(U.shape))
-        R, Sm = out
-        add = nu[..., None] * (np.where(ok[..., None], Sm, 0.) - U)
+        R, Sm = half_rates_s(U, lam, ok, self.B, ex, ey, ez, n_coll or self.n_coll, self.sigma, self.omega)
         B = maxwell_gain(U[:, None], nu[:, None], self.B)[:, 0]
-        return R + add - np.einsum('igmk,ik->igm', B, add.sum(1)[:, [0, 1, 2, 4]])
+        K, self.half = fold_rates(R, Sm, U, nu, ok, B, len(ex) - 1, len(ey) - 1, len(ez) - 1)   # half: the AMR signal
+        return K
 
     def slope(self, U):
         rho = self.ghosts(U)[..., 0].sum(1); y = (rho - rho[0]) / (rho[-1] - rho[0])
