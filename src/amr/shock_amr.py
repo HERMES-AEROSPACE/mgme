@@ -370,10 +370,14 @@ def update_slab_signals(leaves, mu, rates, dt, cfg, step=0):
         leaf.mu = mu[:, i].sum(0)
         fit = fit_maxent_weights(leaf.mu, leaf.xbounds, leaf.ybounds, leaf.zbounds, leaf.lam)
         if fit is not None:
+            first = leaf.x_s is None
             leaf.w, leaf.lam, leaf.x_s, leaf.y_s, leaf.z_s = fit
+            if first:                              # its fit failed when it was split off: no shadows yet
+                leaf.update_shadows()
         r = float(rate[:, i].max())
         leaf.rate_ema = r if not np.isfinite(leaf.rate_ema) else gamma * leaf.rate_ema + (1 - gamma) * r
-        leaf.accumulate_kl()
+        if leaf.x_s is not None:                   # never fitted: no samples, no KL signal
+            leaf.accumulate_kl()
         if leaf.kl_accum > cfg['KL_accum_threshold'] and leaf.rate_ema > cfg['rate_split_threshold']:
             if leaf.can_split(0):
                 todo.append(i)

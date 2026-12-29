@@ -2,7 +2,9 @@
 import numpy as np
 import pytest
 
-from src.amr.shock_amr import halve_boxes
+from src import config_1d as C
+from src.amr import VelocityGroup, shock_amr
+from src.amr.shock_amr import halve_boxes, update_slab_signals
 from src.drivers.shock_boxes import run, shock_states, transverse_edges
 from src.physics.box_mc import fit_flux, half_rates, mirror_average, wide_fit
 from src.shock_helper import ic_analytic
@@ -62,6 +64,24 @@ def test_short_run_splits_and_keeps_the_end_states(tmp_path, cuts, n_t):
     rho = U[..., 0].sum(1)
     np.testing.assert_allclose(rho[[1, -2]], [1., shock_states(3.)[1][0]], rtol=2e-2)
     assert np.load(tmp_path / 'U60.npy').shape == (59, len(boxes), 5)
+
+
+def test_slab_without_a_fit_gets_its_signal_later(monkeypatch):
+    """A slab whose first fit fails has no samples: no crash, no split. Once fitted it must be able to split."""
+    amr = dict(C.AMR, split_mode='binary', split_axes=[0])
+    VelocityGroup.set_amr_config(amr)
+    VelocityGroup.set_master_grid(dict(C.MASTER_GRID, bounds=((0., 4.), (-6.5, 6.5), (-6.5, 6.5)), spacing=(.02, 1., 1.)))
+    leaf = VelocityGroup(bounds=np.array([[0., 4.], [-6.5, 6.5], [-6.5, 6.5]]), depth=0, max_depth=8,
+                         split_axes=[0], split_mode='binary')
+    box = np.array([[0., 4., -6.5, 6.5, -6.5, 6.5]])
+    cold, hot = (ic_analytic(np.ones(1), np.array([u]), np.array([T]), 1, box) for u, T in ((1., .5), (2.5, 1.5)))
+    rates = np.ones((1, 1, 2, 5))
+    with monkeypatch.context() as m:
+        m.setattr(shock_amr, 'fit_maxent_weights', lambda *a, **k: None)
+        assert update_slab_signals([leaf], cold, rates, .1, amr) == []
+    assert update_slab_signals([leaf], cold, rates, .1, amr) == []
+    assert leaf.kl_accum < 1e-6
+    assert update_slab_signals([leaf], hot, rates, .1, amr) == [0]
 
 
 def test_bad_options_raise():
